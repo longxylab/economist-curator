@@ -1,0 +1,792 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{TITLE}}</title>
+  <style>
+    :root {
+      --bg: #faf9f6;
+      --surface: #ffffff;
+      --surface-subtle: #f4f2ec;
+      --ink: #161616;
+      --ink-secondary: #4a4a4a;
+      --muted: #6e6c67;
+      --border: #e3dfd7;
+      --accent: #e3120b;
+      --accent-soft: #fdf2f2;
+      --accent-border: #f3c4c2;
+      --badge-bg: #f1efe9;
+      --read-opacity: 0.56;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      --serif: Georgia, "Times New Roman", "Songti SC", "Noto Serif SC", serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 15px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .top-rule {
+      height: 4px;
+      background: var(--accent);
+      width: 100%;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+
+    header.masthead {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 20px;
+    }
+
+    header.masthead h1 {
+      margin: 0;
+      font-family: var(--serif);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+
+    .masthead-meta {
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .controls-panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin-bottom: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .year-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .year-nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .year-btn,
+    .year-step-btn,
+    .filter-pill {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--ink);
+      border-radius: 6px;
+      padding: 5px 11px;
+      font-size: 13px;
+      cursor: pointer;
+      transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    }
+
+    .year-btn:hover,
+    .year-step-btn:hover:not(:disabled),
+    .filter-pill:hover {
+      background: var(--surface-subtle);
+      border-color: #cfc9be;
+    }
+
+    .year-btn.active,
+    .filter-pill.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .year-step-btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .summary-text {
+      color: var(--ink-secondary);
+      font-size: 13px;
+      font-weight: 500;
+    }
+
+    .filter-bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .search-input {
+      flex: 1 1 280px;
+      min-width: 200px;
+      padding: 7px 12px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 14px;
+      font-family: inherit;
+      background: var(--bg);
+      color: var(--ink);
+    }
+
+    .search-input:focus,
+    .section-select:focus {
+      outline: 2px solid var(--accent-border);
+      border-color: var(--accent);
+      background: var(--surface);
+    }
+
+    .section-select {
+      padding: 7px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-size: 13px;
+      font-family: inherit;
+      background: var(--surface);
+      color: var(--ink);
+      max-width: 240px;
+    }
+
+    .read-filter-group {
+      display: inline-flex;
+      gap: 4px;
+    }
+
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+
+    table.catalog-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: auto;
+    }
+
+    table.catalog-table thead th {
+      text-align: left;
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--muted);
+      background: var(--surface-subtle);
+      border-bottom: 1px solid var(--border);
+      padding: 11px 12px;
+      white-space: nowrap;
+      user-select: none;
+    }
+
+    th.sortable {
+      cursor: pointer;
+    }
+
+    th.sortable:hover {
+      color: var(--ink);
+    }
+
+    .sort-indicator {
+      display: inline-block;
+      margin-left: 4px;
+      font-size: 11px;
+      opacity: 0.45;
+    }
+
+    th.sortable[aria-sort="ascending"] .sort-indicator,
+    th.sortable[aria-sort="descending"] .sort-indicator {
+      opacity: 1;
+      color: var(--accent);
+    }
+
+    table.catalog-table tbody tr {
+      border-bottom: 1px solid var(--border);
+      transition: background 0.1s ease, opacity 0.15s ease;
+    }
+
+    table.catalog-table tbody tr:last-child {
+      border-bottom: none;
+    }
+
+    table.catalog-table tbody tr:hover {
+      background: #fcfbf8;
+    }
+
+    table.catalog-table tbody tr.is-read {
+      opacity: var(--read-opacity);
+    }
+
+    table.catalog-table td {
+      padding: 14px 12px;
+      vertical-align: top;
+    }
+
+    td.col-read {
+      width: 42px;
+      text-align: center;
+      padding-top: 16px;
+    }
+
+    .read-toggle {
+      width: 15px;
+      height: 15px;
+      accent-color: var(--ink);
+      cursor: pointer;
+    }
+
+    td.col-score {
+      width: 72px;
+      white-space: nowrap;
+      font-family: var(--mono);
+      font-size: 15px;
+      color: var(--ink-secondary);
+    }
+
+    td.col-score.is-high strong {
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    td.col-article {
+      min-width: 320px;
+    }
+
+    .article-header-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .article-link {
+      font-family: var(--serif);
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--ink);
+      text-decoration: none;
+      line-height: 1.35;
+    }
+
+    .article-link:hover {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .article-title-plain {
+      font-family: var(--serif);
+      font-size: 17px;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .pdf-missing-note {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .article-kicker {
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .article-reason {
+      margin: 5px 0 0;
+      color: var(--ink-secondary);
+      font-size: 14px;
+    }
+
+    details.rubric-details {
+      margin-top: 8px;
+      font-size: 13px;
+    }
+
+    details.rubric-details summary {
+      cursor: pointer;
+      color: var(--muted);
+      font-size: 12px;
+      user-select: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    details.rubric-details summary:hover {
+      color: var(--ink);
+    }
+
+    .rubric-panel {
+      margin-top: 8px;
+      padding: 10px 12px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .rubric-meta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .section-tag {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: #9e1510;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .score-badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--badge-bg);
+      color: var(--ink-secondary);
+      font-size: 12px;
+      font-family: var(--mono);
+    }
+
+    .rubric-critique {
+      margin: 0;
+      color: var(--ink-secondary);
+      font-size: 13px;
+      line-height: 1.55;
+    }
+
+    .rubric-critique strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    td.col-issue {
+      width: 185px;
+      white-space: nowrap;
+      font-size: 13px;
+      color: var(--ink-secondary);
+      font-family: var(--mono);
+    }
+
+    .issue-pages {
+      display: block;
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .badge-supplement {
+      display: inline-block;
+      margin-right: 4px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: #9e1510;
+      font-family: var(--sans);
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .empty-state {
+      padding: 40px 20px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+
+    footer.page-footer {
+      margin-top: 22px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .container {
+        padding: 18px 12px 48px;
+      }
+
+      header.masthead h1 {
+        font-size: 22px;
+      }
+
+      td.col-issue {
+        white-space: normal;
+        width: auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="top-rule"></div>
+  <main class="container">
+    <header class="masthead">
+      <h1>{{TITLE}}</h1>
+      <div class="masthead-meta">已收录 {{ISSUE_COUNT}} 期 · 更新于 {{GENERATED_AT}}</div>
+    </header>
+
+    <section class="controls-panel" aria-label="筛选与导航">
+      <div class="year-bar">
+        <div class="year-nav" role="tablist" aria-label="年份导航">
+          <button type="button" id="prev-year-btn" class="year-step-btn" title="上一年" aria-label="上一年">←</button>
+          {{YEAR_TABS}}
+          <button type="button" id="next-year-btn" class="year-step-btn" title="下一年" aria-label="下一年">→</button>
+        </div>
+        <div id="catalog-summary" class="summary-text">{{SUMMARY_TEXT}}</div>
+      </div>
+
+      <div class="filter-bar">
+        <input
+          type="search"
+          id="search-input"
+          class="search-input"
+          placeholder="搜索标题、栏目、期号、分数、推荐理由、长处或短板..."
+          aria-label="搜索精选文章"
+        >
+        <select id="section-filter" class="section-select" aria-label="按栏目筛选">
+          <option value="">全部栏目</option>
+          {{SECTION_OPTIONS}}
+        </select>
+        <div class="read-filter-group" role="group" aria-label="阅读状态筛选">
+          <button type="button" class="filter-pill active" data-read-filter="all">全部</button>
+          <button type="button" class="filter-pill" data-read-filter="unread">未读</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="table-wrap">
+      <table class="catalog-table" id="catalog-table">
+        <thead>
+          <tr>
+            <th scope="col" title="标记已读">读</th>
+            <th scope="col" class="sortable" data-sort="score" aria-sort="descending">分数<span class="sort-indicator">↓</span></th>
+            <th scope="col" class="sortable" data-sort="title" aria-sort="none">文章<span class="sort-indicator">↕</span></th>
+            <th scope="col" class="sortable" data-sort="date" aria-sort="none">期号与原刊页码<span class="sort-indicator">↕</span></th>
+          </tr>
+        </thead>
+        <tbody id="catalog-tbody">
+{{TABLE_ROWS}}
+        </tbody>
+      </table>
+      <div id="empty-state" class="empty-state{{EMPTY_STATE_CLASS}}">暂无符合筛选条件的精选文章。</div>
+    </section>
+
+    <footer class="page-footer">
+      Economist Curator · 纯本地静态归档（离线可打开）
+    </footer>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var STORAGE_KEY = "economist_curator_read_v1";
+      var tbody = document.getElementById("catalog-tbody");
+      var rows = Array.prototype.slice.call(tbody.querySelectorAll("tr.article-row"));
+      var yearButtons = Array.prototype.slice.call(document.querySelectorAll(".year-btn"));
+      var specificYears = yearButtons
+        .map(function (btn) { return btn.getAttribute("data-year-tab"); })
+        .filter(function (val) { return val !== "all"; });
+      var prevYearBtn = document.getElementById("prev-year-btn");
+      var nextYearBtn = document.getElementById("next-year-btn");
+      var searchInput = document.getElementById("search-input");
+      var sectionFilter = document.getElementById("section-filter");
+      var readFilterBtns = Array.prototype.slice.call(document.querySelectorAll("[data-read-filter]"));
+      var sortHeaders = Array.prototype.slice.call(document.querySelectorAll("th.sortable"));
+      var summaryEl = document.getElementById("catalog-summary");
+      var emptyStateEl = document.getElementById("empty-state");
+
+      var state = {
+        year: "all",
+        query: "",
+        section: "",
+        readFilter: "all",
+        sortKey: "score",
+        sortDir: "desc"
+      };
+
+      function loadReadMap() {
+        try {
+          var raw = window.localStorage.getItem(STORAGE_KEY);
+          if (!raw) return {};
+          var parsed = JSON.parse(raw);
+          return parsed && typeof parsed === "object" ? parsed : {};
+        } catch (_) {
+          return {};
+        }
+      }
+
+      function saveReadMap(map) {
+        try {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(map));
+        } catch (_) {
+          // Ignore storage errors in restricted file:// contexts.
+        }
+      }
+
+      var readMap = loadReadMap();
+
+      rows.forEach(function (row) {
+        var id = row.getAttribute("data-article-id") || "";
+        var checkbox = row.querySelector(".read-toggle");
+        var isRead = Boolean(readMap[id]);
+        row.classList.toggle("is-read", isRead);
+        if (checkbox) {
+          checkbox.checked = isRead;
+          checkbox.addEventListener("change", function () {
+            if (checkbox.checked) {
+              readMap[id] = true;
+            } else {
+              delete readMap[id];
+            }
+            row.classList.toggle("is-read", checkbox.checked);
+            saveReadMap(readMap);
+            applyFilters();
+          });
+        }
+      });
+
+      function updateYearNavUI() {
+        yearButtons.forEach(function (btn) {
+          var active = btn.getAttribute("data-year-tab") === state.year;
+          btn.classList.toggle("active", active);
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        });
+
+        if (specificYears.length === 0) {
+          prevYearBtn.disabled = true;
+          nextYearBtn.disabled = true;
+          return;
+        }
+        if (state.year === "all") {
+          prevYearBtn.disabled = false;
+          nextYearBtn.disabled = true;
+          return;
+        }
+        var idx = specificYears.indexOf(state.year);
+        prevYearBtn.disabled = idx <= 0;
+        nextYearBtn.disabled = idx === -1 || idx >= specificYears.length - 1;
+      }
+
+      function updateSummary(visibleRows, yearTotalCount) {
+        var prefix = state.year === "all" ? "全部" : state.year + " 年";
+        var count = visibleRows.length;
+        var text = prefix + " · 共 " + count + " 篇";
+        if (count > 0) {
+          var dates = visibleRows
+            .map(function (r) { return r.getAttribute("data-date") || ""; })
+            .filter(Boolean)
+            .sort();
+          if (dates.length > 0) {
+            var first = dates[0];
+            var last = dates[dates.length - 1];
+            text += " · " + (first === last ? first : first + " 至 " + last);
+          }
+        }
+        if (count !== yearTotalCount) {
+          text += "（共 " + yearTotalCount + " 篇）";
+        }
+        summaryEl.textContent = text;
+      }
+
+      function applyFilters() {
+        var terms = state.query
+          .trim()
+          .toLowerCase()
+          .split(/\s+/)
+          .filter(Boolean);
+
+        var visibleRows = [];
+        var yearTotalCount = 0;
+
+        rows.forEach(function (row) {
+          var rowYear = row.getAttribute("data-year") || "";
+          var inYear = state.year === "all" || rowYear === state.year;
+          if (inYear) {
+            yearTotalCount += 1;
+          }
+
+          var matchesSection = !state.section || row.getAttribute("data-section") === state.section;
+          var isRead = row.classList.contains("is-read");
+          var matchesRead = state.readFilter === "all" || !isRead;
+
+          var haystack = row.getAttribute("data-search") || "";
+          var matchesQuery = terms.every(function (term) {
+            return haystack.indexOf(term) !== -1;
+          });
+
+          var visible = inYear && matchesSection && matchesRead && matchesQuery;
+          row.classList.toggle("hidden", !visible);
+          if (visible) {
+            visibleRows.push(row);
+          }
+        });
+
+        emptyStateEl.classList.toggle("hidden", visibleRows.length > 0);
+        updateSummary(visibleRows, yearTotalCount);
+        updateYearNavUI();
+      }
+
+      function compareRows(a, b) {
+        var dir = state.sortDir === "asc" ? 1 : -1;
+        var cmp = 0;
+        if (state.sortKey === "score") {
+          var sa = parseFloat(a.getAttribute("data-score") || "0");
+          var sb = parseFloat(b.getAttribute("data-score") || "0");
+          cmp = (sa - sb) * dir;
+          if (cmp === 0) {
+            var da = a.getAttribute("data-date") || "";
+            var db = b.getAttribute("data-date") || "";
+            cmp = db.localeCompare(da);
+          }
+        } else if (state.sortKey === "title") {
+          var ta = a.getAttribute("data-title") || "";
+          var tb = b.getAttribute("data-title") || "";
+          cmp = ta.localeCompare(tb) * dir;
+        } else if (state.sortKey === "date") {
+          var d1 = a.getAttribute("data-date") || "";
+          var d2 = b.getAttribute("data-date") || "";
+          cmp = d1.localeCompare(d2) * dir;
+          if (cmp === 0) {
+            var p1 = parseInt(a.getAttribute("data-page") || "0", 10);
+            var p2 = parseInt(b.getAttribute("data-page") || "0", 10);
+            cmp = (p1 - p2) * dir;
+          }
+        }
+        if (cmp === 0) {
+          var pa = parseInt(a.getAttribute("data-page") || "0", 10);
+          var pb = parseInt(b.getAttribute("data-page") || "0", 10);
+          cmp = pa - pb;
+        }
+        return cmp;
+      }
+
+      function applySort() {
+        rows.sort(compareRows);
+        rows.forEach(function (row) {
+          tbody.appendChild(row);
+        });
+        sortHeaders.forEach(function (th) {
+          var key = th.getAttribute("data-sort");
+          var indicator = th.querySelector(".sort-indicator");
+          if (key === state.sortKey) {
+            th.setAttribute("aria-sort", state.sortDir === "asc" ? "ascending" : "descending");
+            if (indicator) indicator.textContent = state.sortDir === "asc" ? "↑" : "↓";
+          } else {
+            th.setAttribute("aria-sort", "none");
+            if (indicator) indicator.textContent = "↕";
+          }
+        });
+      }
+
+      yearButtons.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          state.year = btn.getAttribute("data-year-tab") || "all";
+          applyFilters();
+        });
+      });
+
+      prevYearBtn.addEventListener("click", function () {
+        if (specificYears.length === 0) return;
+        if (state.year === "all") {
+          state.year = specificYears[specificYears.length - 1];
+        } else {
+          var idx = specificYears.indexOf(state.year);
+          if (idx > 0) {
+            state.year = specificYears[idx - 1];
+          }
+        }
+        applyFilters();
+      });
+
+      nextYearBtn.addEventListener("click", function () {
+        if (specificYears.length === 0) return;
+        var idx = specificYears.indexOf(state.year);
+        if (idx >= 0 && idx < specificYears.length - 1) {
+          state.year = specificYears[idx + 1];
+          applyFilters();
+        }
+      });
+
+      searchInput.addEventListener("input", function () {
+        state.query = searchInput.value;
+        applyFilters();
+      });
+
+      sectionFilter.addEventListener("change", function () {
+        state.section = sectionFilter.value;
+        applyFilters();
+      });
+
+      readFilterBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          state.readFilter = btn.getAttribute("data-read-filter") || "all";
+          readFilterBtns.forEach(function (other) {
+            other.classList.toggle("active", other === btn);
+          });
+          applyFilters();
+        });
+      });
+
+      sortHeaders.forEach(function (th) {
+        th.addEventListener("click", function () {
+          var key = th.getAttribute("data-sort") || "score";
+          if (state.sortKey === key) {
+            state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+          } else {
+            state.sortKey = key;
+            state.sortDir = key === "title" ? "asc" : "desc";
+          }
+          applySort();
+        });
+      });
+
+      applySort();
+      applyFilters();
+    })();
+  </script>
+</body>
+</html>

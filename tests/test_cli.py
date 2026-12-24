@@ -214,9 +214,6 @@ class TestCliRuntimeConfigAndDispatch:
         "argv",
         [
             ["run"],
-            ["rebuild"],
-            ["inspect", "2026-11-14"],
-            ["status"],
         ],
     )
     def test_stub_handlers_report_unimplemented_cleanly(
@@ -335,4 +332,489 @@ class TestPhase2InspectAndDryRunCli:
         captured = capsys.readouterr()
         assert "2026-11-14" in captured.out
         assert "broken.pdf" in captured.err
+
+
+class TestPhase3RebuildInspectStatusCli:
+    def _write_pdf(self, path: Path, pages: list[str]) -> Path:
+        import pymupdf
+
+        doc = pymupdf.open()
+        for text in pages:
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((72, 100), text, fontsize=12)
+        doc.save(path)
+        doc.close()
+        return path
+
+    def _seed_saved_issues(self, inbox: Path, out_dir: Path) -> None:
+        from datetime import datetime, timezone
+
+        from economist_curator.models import (
+            ArticleRecord,
+            ArticleStatus,
+            ConfigSnapshot,
+            IssueRecord,
+            IssueStatus,
+            RubricScores,
+            Stage1Result,
+            Stage2Result,
+            TokenUsage,
+        )
+        from economist_curator.pdf.discovery import compute_sha256
+        from economist_curator.storage.store import IssueStore
+
+        inbox.mkdir(parents=True, exist_ok=True)
+        pdf_nov = self._write_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf",
+            [
+                "The Economist November 14th 2026 Cover",
+                "The Economist November 14th 2026 Surveying the surveys page 1",
+                "The Economist November 14th 2026 Surveying the surveys page 2",
+                "The Economist November 14th 2026 Near miss deep dive",
+                "The Economist November 14th 2026 Routine piece",
+            ],
+        )
+        pdf_sep = self._write_pdf(
+            inbox / "The_Economist_Asia_Edition_-_5_September_2026.pdf",
+            [
+                "The Economist September 5th 2026 Cover",
+                "The Economist September 5th 2026 Billion-dollar baby",
+            ],
+        )
+        # Unprocessed October issue in inbox
+        self._write_pdf(
+            inbox / "The_Economist_Asia_Edition_-_10_October_2026.pdf",
+            ["The Economist October 10th 2026 Cover"],
+        )
+
+        snap = ConfigSnapshot(
+            stage1_model="gemini-2.5-flash",
+            stage2_model="gemini-2.5-pro",
+            stage1_cutoff=7.5,
+            threshold=9.0,
+        )
+
+        winner = ArticleRecord(
+            article_id="2026-11-14_p071_01",
+            section="International",
+            toc_label="The wisdom of pollsters",
+            headline="Surveying the surveys",
+            printed_page_start=71,
+            printed_page_end=72,
+            pdf_page_start=2,
+            pdf_page_end=3,
+            word_count=2000,
+            status=ArticleStatus.JUDGED,
+            stage1=Stage1Result(
+                confirmed_headline="Surveying the surveys",
+                article_type="data_analysis",
+                preliminary_score=8.5,
+                pass_to_stage2=True,
+                triage_reason="跨国选举民调数据。",
+            ),
+            stage2=Stage2Result(
+                confirmed_headline="Surveying the surveys",
+                scores=RubricScores(
+                    info_gain=3.0,
+                    evidence_argument=3.0,
+                    long_term_value=2.0,
+                    reading_roi=1.5,
+                ),
+                has_irreplaceable_strength=True,
+                standout_strength="49国469场选举的量化拆解。",
+                main_weakness="对发展中国家样本偏差着墨不多。",
+                worth_full_read=True,
+                recommendation_reason="用49国469场选举拆解民调误差来源。",
+            ),
+            selected=True,
+        )
+        near_miss = ArticleRecord(
+            article_id="2026-11-14_p080_01",
+            section="Finance & economics",
+            toc_label="Near miss",
+            headline="Near miss deep dive",
+            printed_page_start=80,
+            printed_page_end=80,
+            pdf_page_start=4,
+            pdf_page_end=4,
+            word_count=1500,
+            status=ArticleStatus.JUDGED,
+            stage1=Stage1Result(
+                confirmed_headline="Near miss deep dive",
+                article_type="analysis",
+                preliminary_score=8.0,
+                pass_to_stage2=True,
+                triage_reason="金融结构分析。",
+            ),
+            stage2=Stage2Result(
+                confirmed_headline="Near miss deep dive",
+                scores=RubricScores(
+                    info_gain=2.5,
+                    evidence_argument=2.5,
+                    long_term_value=2.0,
+                    reading_roi=1.5,
+                ),
+                has_irreplaceable_strength=True,
+                standout_strength="拆解了非银机构的杠杆传导路径。",
+                main_weakness="缺乏历史危机周期的横向对比。",
+                worth_full_read=True,
+                recommendation_reason="梳理私募信贷杠杆链条的关键脆弱点。",
+            ),
+            selected=False,
+        )
+        screened_out = ArticleRecord(
+            article_id="2026-11-14_p090_01",
+            section="Asia",
+            toc_label="Routine piece",
+            headline="Routine piece",
+            printed_page_start=90,
+            printed_page_end=90,
+            pdf_page_start=5,
+            pdf_page_end=5,
+            word_count=600,
+            status=ArticleStatus.SCREENED_OUT,
+            stage1=Stage1Result(
+                confirmed_headline="Routine piece",
+                article_type="news",
+                preliminary_score=5.5,
+                pass_to_stage2=False,
+                triage_reason="常规时政简讯。",
+            ),
+            selected=False,
+        )
+        failed = ArticleRecord(
+            article_id="2026-11-14_p092_01",
+            section="Culture",
+            toc_label="Failed essay",
+            headline="Failed essay",
+            printed_page_start=92,
+            printed_page_end=92,
+            pdf_page_start=5,
+            pdf_page_end=5,
+            word_count=1100,
+            status=ArticleStatus.FAILED,
+            error="HTTP 503 after 5 retries",
+            selected=False,
+        )
+
+        store = IssueStore(out_dir)
+        store.save_issue(
+            IssueRecord(
+                issue_date="2026-11-14",
+                source_filename=pdf_nov.name,
+                source_sha256=compute_sha256(pdf_nov),
+                page_count=5,
+                status=IssueStatus.PARTIAL_ERROR,
+                processed_at=datetime(2026, 12, 24, 16, 30, tzinfo=timezone.utc),
+                config_snapshot=snap,
+                usage=TokenUsage(
+                    stage1_input_tokens=10000,
+                    stage1_output_tokens=1200,
+                    stage2_input_tokens=20000,
+                    stage2_output_tokens=2400,
+                ),
+                articles=[winner, near_miss, screened_out, failed],
+            )
+        )
+        store.save_issue(
+            IssueRecord(
+                issue_date="2026-09-05",
+                source_filename=pdf_sep.name,
+                source_sha256=compute_sha256(pdf_sep),
+                page_count=2,
+                status=IssueStatus.COMPLETED,
+                processed_at=datetime(2026, 12, 24, 16, 0, tzinfo=timezone.utc),
+                config_snapshot=snap,
+                usage=TokenUsage(
+                    stage1_input_tokens=5000,
+                    stage1_output_tokens=600,
+                    stage2_input_tokens=8000,
+                    stage2_output_tokens=900,
+                ),
+                articles=[
+                    ArticleRecord(
+                        article_id="2026-09-05_p076_01",
+                        section="Business",
+                        toc_label="Billion-dollar baby",
+                        headline="Billion-dollar baby",
+                        printed_page_start=76,
+                        printed_page_end=76,
+                        pdf_page_start=2,
+                        pdf_page_end=2,
+                        word_count=1700,
+                        status=ArticleStatus.JUDGED,
+                        stage2=Stage2Result(
+                            confirmed_headline="Billion-dollar baby",
+                            scores=RubricScores(
+                                info_gain=3.0,
+                                evidence_argument=3.0,
+                                long_term_value=1.5,
+                                reading_roi=1.5,
+                            ),
+                            has_irreplaceable_strength=True,
+                            standout_strength="一手财务拆解与产业案例。",
+                            main_weakness="对监管变动假设较乐观。",
+                            worth_full_read=True,
+                            recommendation_reason="深度拆解独角兽资本结构与商业模式。",
+                        ),
+                        selected=True,
+                    )
+                ],
+            )
+        )
+
+    def test_rebuild_exports_pdfs_updates_threshold_prunes_stale_and_renders_html(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        self._seed_saved_issues(inbox, out_dir)
+        # Unrelated user file in output dir must never be deleted
+        (out_dir / "My Reading Notes.pdf").write_bytes(b"keep me")
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        # 1) Rebuild at default threshold 9.0 -> exports 2 winners
+        code = cli.main(
+            [
+                "rebuild",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "2 selected" in out
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+        assert (out_dir / "Billion-dollar baby.pdf").is_file()
+        assert not (out_dir / "Near miss deep dive.pdf").exists()
+        assert (out_dir / "data" / "catalog.json").is_file()
+        html = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert "Surveying the surveys" in html
+        assert "Near miss deep dive" not in html
+
+        # 2) Rebuild with --threshold 8.5 -> additionally exports near_miss
+        code2 = cli.main(
+            [
+                "rebuild",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--threshold",
+                "8.5",
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code2 == 0
+        assert (out_dir / "Near miss deep dive.pdf").is_file()
+        html2 = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert "Near miss deep dive" in html2
+
+        # 3) Rebuild back at --threshold 9.0 --prune-unselected -> prunes near_miss only
+        code3 = cli.main(
+            [
+                "rebuild",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--threshold",
+                "9.0",
+                "--prune-unselected",
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code3 == 0
+        assert not (out_dir / "Near miss deep dive.pdf").exists()
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+        assert (out_dir / "My Reading Notes.pdf").is_file()
+
+    def test_inspect_saved_issue_date_shows_scores_near_misses_failures_and_filters(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        self._seed_saved_issues(inbox, out_dir)
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        # Default view: judged (including near-miss 8.5) + failed, excludes screened_out
+        code = cli.main(
+            ["inspect", "2026-11-14", "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "Surveying the surveys" in out
+        assert "9.5" in out
+        assert "Near miss deep dive" in out
+        assert "8.5" in out
+        assert "Failed essay" in out
+        assert "HTTP 503" in out
+        assert "Routine piece" not in out
+
+        # --min-score 9.0 hides 8.5 near-miss and failed items
+        code_min = cli.main(
+            [
+                "inspect",
+                "2026-11-14",
+                "--output",
+                str(out_dir),
+                "--min-score",
+                "9.0",
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code_min == 0
+        out_min = capsys.readouterr().out
+        assert "Surveying the surveys" in out_min
+        assert "Near miss deep dive" not in out_min
+        assert "Failed essay" not in out_min
+
+        # --all includes screened_out too
+        code_all = cli.main(
+            [
+                "inspect",
+                "2026-11-14",
+                "--output",
+                str(out_dir),
+                "--all",
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code_all == 0
+        out_all = capsys.readouterr().out
+        assert "Routine piece" in out_all
+
+        # Missing issue date returns exit code 1 cleanly
+        code_missing = cli.main(
+            ["inspect", "2026-01-01", "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code_missing == 1
+        err_missing = capsys.readouterr().err.lower()
+        assert "not found" in err_missing or "no saved issue" in err_missing
+
+    def test_status_displays_inbox_states_selected_counts_and_token_usage(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        self._seed_saved_issues(inbox, out_dir)
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        code = cli.main(
+            [
+                "status",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "2026-09-05" in out
+        assert "completed" in out
+        assert "2026-10-10" in out
+        assert "unprocessed" in out
+        assert "2026-11-14" in out
+        assert "partial_error" in out
+        # Cumulative token totals: Stage 1 = 15,000 in / 1,800 out; Stage 2 = 28,000 in / 3,300 out
+        assert "15,000" in out
+        assert "28,000" in out
+
+    def test_rebuild_handles_cross_issue_title_collision_and_missing_inbox(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        self._seed_saved_issues(inbox, out_dir)
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        # Give both issues the same confirmed headline "Turning-point"
+        store = IssueStore(out_dir)
+        for date_str in ("2026-09-05", "2026-11-14"):
+            issue = store.load_issue(date_str)
+            assert issue is not None
+            issue.articles[0].headline = "Turning-point"
+            assert issue.articles[0].stage2 is not None
+            issue.articles[0].stage2.confirmed_headline = "Turning-point"
+            store.save_issue(issue)
+
+        code = cli.main(
+            ["rebuild", "--inbox", str(inbox), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code == 0
+        assert (out_dir / "Turning-point.pdf").is_file()
+        assert (out_dir / "Turning-point (2026-11-14).pdf").is_file()
+        html = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert 'href="Turning-point.pdf"' in html
+        assert 'href="Turning-point%20%282026-11-14%29.pdf"' in html
+
+        # Rebuild against an empty/missing inbox when PDFs need export warns cleanly and exits 0
+        (out_dir / "Turning-point.pdf").unlink()
+        code_warn = cli.main(
+            [
+                "rebuild",
+                "--inbox",
+                str(tmp_path / "missing_inbox"),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code_warn == 0
+        assert "warning" in capsys.readouterr().err.lower()
+
+    def test_status_reports_stale_sha_archived_saved_issue_and_corrupt_pdf(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        self._seed_saved_issues(inbox, out_dir)
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        # Modify Sep PDF (SHA mismatch), delete Nov PDF (saved-only), add corrupt PDF
+        self._write_pdf(
+            inbox / "The_Economist_Asia_Edition_-_5_September_2026.pdf",
+            ["The Economist September 5th 2026 Modified Cover"],
+        )
+        (inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf").unlink()
+        (inbox / "corrupt.pdf").write_bytes(b"not a valid pdf")
+
+        code = cli.main(
+            ["status", "--inbox", str(inbox), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "stale(sha)" in out
+        assert "(not in inbox)" in out
+        assert "corrupt.pdf" in out
+
 

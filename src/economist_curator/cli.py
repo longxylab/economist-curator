@@ -8,9 +8,25 @@ from pathlib import Path
 import re
 import sys
 
+import pymupdf
+
 from economist_curator.config import AppConfig, ConfigError, load_config
-from economist_curator.pdf.discovery import PdfDiscoveryError, discover_inbox, discover_issue
+from economist_curator.models import ArticleRecord, ArticleStatus, IssueRecord, TokenUsage
+from economist_curator.pdf.discovery import (
+    DiscoveredIssue,
+    PdfDiscoveryError,
+    discover_inbox,
+    discover_issue,
+)
+from economist_curator.pdf.exporter import (
+    PdfExportError,
+    build_exported_pdf_ownership,
+    export_article_pdf,
+    prune_unselected_pdfs,
+)
 from economist_curator.pdf.parser import ParsedIssue, parse_issue
+from economist_curator.storage.html_render import write_index_html
+from economist_curator.storage.store import IssueStore, StoreError
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -335,19 +351,282 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     return 0 if error_count == 0 else 1
 
 
+def _find_source_pdf_for_issue(
+    issue: IssueRecord,
+    inbox_dir: Path,
+    inbox_cache: dict[str, list[DiscoveredIssue]] | None,
+) -> tuple[Path | None, dict[str, list[DiscoveredIssue]] | None]:
+    """Locate the original source PDF for an issue inside ``inbox_dir`` lazily."""
+    direct = inbox_dir / issue.source_filename
+    if direct.is_file():
+        return direct, inbox_cache
+
+    if not inbox_dir.is_dir():
+        return None, inbox_cache
+
+    if inbox_cache is None:
+        try:
+            discovered = discover_inbox(inbox_dir)
+            inbox_cache = {"all": discovered.issues}
+        except PdfDiscoveryError:
+            inbox_cache = {"all": []}
+
+    candidates = inbox_cache.get("all", [])
+    for item in candidates:
+        if item.source_sha256 == issue.source_sha256:
+            return item.path, inbox_cache
+    for item in candidates:
+        if item.issue_date == issue.issue_date:
+            return item.path, inbox_cache
+    return None, inbox_cache
+
+
 def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
-    """Handler for `economist-curator rebuild` (implemented in later phases)."""
-    _ = (args, config)
-    print("Command 'rebuild' is not yet implemented.", file=sys.stderr)
-    return 1
+    """Handler for `economist-curator rebuild` (zero Gemini API calls)."""
+    store = IssueStore(config.paths.output_dir)
+    try:
+        issues = store.load_all_issues()
+    except StoreError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    threshold = config.judging.threshold
+    for issue in issues:
+        for article in issue.articles:
+            article.reevaluate_selection(threshold=threshold)
+        issue.config_snapshot.threshold = threshold
+
+    pruned: list[str] = []
+    if args.prune_unselected:
+        pruned = prune_unselected_pdfs(issues, store.output_dir)
+
+    ownership = build_exported_pdf_ownership(issues)
+    exported_count = 0
+    inbox_cache: dict[str, list[DiscoveredIssue]] | None = None
+
+    for issue in issues:
+        missing_exports = [
+            article
+            for article in issue.articles
+            if article.selected
+            and (
+                not article.exported_pdf
+                or not (store.output_dir / article.exported_pdf).is_file()
+            )
+        ]
+        if not missing_exports:
+            continue
+
+        source_pdf, inbox_cache = _find_source_pdf_for_issue(
+            issue,
+            config.paths.inbox_dir,
+            inbox_cache,
+        )
+        if source_pdf is None:
+            print(
+                f"Warning: Source PDF '{issue.source_filename}' for {issue.issue_date} "
+                f"not found in {config.paths.inbox_dir}; skipping PDF export for "
+                f"{len(missing_exports)} selected article(s).",
+                file=sys.stderr,
+            )
+            continue
+
+        try:
+            src_doc = pymupdf.open(source_pdf)
+        except (pymupdf.FileDataError, RuntimeError, OSError) as exc:
+            print(
+                f"Warning: Failed to open '{source_pdf}' for {issue.issue_date}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+
+        try:
+            for article in missing_exports:
+                try:
+                    exported_name = export_article_pdf(
+                        src_doc,
+                        article,
+                        issue_date=issue.issue_date,
+                        output_dir=store.output_dir,
+                        existing_owners=ownership,
+                    )
+                    article.exported_pdf = exported_name
+                    exported_count += 1
+                except PdfExportError as exc:
+                    print(
+                        f"Warning: Failed to export '{article.display_headline}' "
+                        f"({article.article_id}): {exc}",
+                        file=sys.stderr,
+                    )
+        finally:
+            src_doc.close()
+
+    try:
+        for issue in issues:
+            store.save_issue(issue)
+        catalog = store.compile_and_save_catalog(issues)
+        write_index_html(catalog, store.index_html_path)
+    except (StoreError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Rebuilt catalog from {len(issues)} issue(s) (threshold >= {threshold:.1f}): "
+        f"{len(catalog.selected_articles)} selected, {exported_count} exported, "
+        f"{len(pruned)} pruned."
+    )
+    print(f"Updated {store.catalog_path} and {store.index_html_path}.")
+    return 0
+
+
+def _fmt_subscore_compact(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else f"{value:.1f}"
+
+
+def _format_article_status_label(article: ArticleRecord, threshold: float) -> str:
+    if article.selected:
+        return "SELECTED"
+    if article.status == ArticleStatus.JUDGED and article.stage2 is not None:
+        score = article.stage2.total_score
+        if score >= threshold:
+            failed_gates: list[str] = []
+            if not article.stage2.has_irreplaceable_strength:
+                failed_gates.append("!strength")
+            if not article.stage2.worth_full_read:
+                failed_gates.append("!full_read")
+            gate_str = ",".join(failed_gates) or "gate"
+            return f"gate({gate_str})"
+        if score >= max(0.0, threshold - 1.0):
+            return "near-miss"
+        return "judged"
+    if article.status == ArticleStatus.FAILED:
+        return "FAILED"
+    return article.status.value
+
+
+def _print_saved_issue_inspection(
+    issue: IssueRecord,
+    *,
+    min_score: float | None = None,
+    show_all: bool = False,
+) -> None:
+    judged_count = sum(1 for a in issue.articles if a.status == ArticleStatus.JUDGED)
+    selected_count = sum(1 for a in issue.articles if a.selected)
+    screened_out_count = sum(1 for a in issue.articles if a.status == ArticleStatus.SCREENED_OUT)
+    failed_count = sum(1 for a in issue.articles if a.status == ArticleStatus.FAILED)
+    threshold = issue.config_snapshot.threshold
+
+    print(
+        f"Issue: {issue.issue_date} | Status: {issue.status.value} | "
+        f"File: {issue.source_filename} | Pages: {issue.page_count}"
+    )
+    print(
+        f"Articles: {len(issue.articles)} total | {judged_count} judged | "
+        f"{selected_count} selected (>= {threshold:.1f}) | "
+        f"{screened_out_count} screened_out | {failed_count} failed"
+    )
+    print(
+        f"Tokens: Stage 1 {issue.usage.stage1_input_tokens:,} in / "
+        f"{issue.usage.stage1_output_tokens:,} out | "
+        f"Stage 2 {issue.usage.stage2_input_tokens:,} in / "
+        f"{issue.usage.stage2_output_tokens:,} out"
+    )
+
+    if min_score is not None:
+        filtered = [
+            a
+            for a in issue.articles
+            if a.stage2 is not None and a.stage2.total_score >= min_score
+        ]
+    elif show_all:
+        filtered = list(issue.articles)
+    else:
+        filtered = [
+            a
+            for a in issue.articles
+            if a.status in {ArticleStatus.JUDGED, ArticleStatus.FAILED, ArticleStatus.SCREENED_IN}
+        ]
+
+    status_rank = {
+        ArticleStatus.JUDGED: 0,
+        ArticleStatus.FAILED: 1,
+        ArticleStatus.SCREENED_IN: 2,
+        ArticleStatus.SCREENED_OUT: 3,
+        ArticleStatus.EXTRACTED: 4,
+    }
+    filtered.sort(
+        key=lambda a: (
+            status_rank.get(a.status, 9),
+            -(a.stage2.total_score if a.stage2 is not None else -1.0),
+            a.printed_page_start,
+            a.article_id,
+        )
+    )
+
+    print()
+    if not filtered:
+        print("No articles match the current filter.")
+        return
+
+    print(
+        f"{'Score':<6} {'State':<14} {'I/E/L/R':<13} {'Section':<20} {'Pages':<7} Headline"
+    )
+    print("-" * 100)
+    for article in filtered:
+        if article.stage2 is not None:
+            score_str = f"{article.stage2.total_score:.1f}"
+            s = article.stage2.scores
+            sub_str = (
+                f"{_fmt_subscore_compact(s.info_gain)}/"
+                f"{_fmt_subscore_compact(s.evidence_argument)}/"
+                f"{_fmt_subscore_compact(s.long_term_value)}/"
+                f"{_fmt_subscore_compact(s.reading_roi)}"
+            )
+        elif article.stage1 is not None:
+            score_str = f"s1:{article.stage1.preliminary_score:.1f}"
+            sub_str = "-"
+        else:
+            score_str = "-"
+            sub_str = "-"
+
+        state_label = _format_article_status_label(article, threshold)
+        supp_tag = " [增刊]" if article.is_supplement else ""
+        print(
+            f"{score_str:<6} {state_label:<14} {sub_str:<13} "
+            f"{article.section[:20]:<20} {article.printed_pages_display:<7} "
+            f"{article.display_headline}{supp_tag}"
+        )
+        if article.status == ArticleStatus.FAILED and article.error:
+            print(f"       Error: {article.error}")
+        elif article.stage2 is not None and (
+            article.selected or article.stage2.total_score >= max(0.0, threshold - 1.0)
+        ):
+            print(f"       长处: {article.stage2.standout_strength}")
+            print(f"       短板: {article.stage2.main_weakness}")
 
 
 def cmd_inspect(args: argparse.Namespace, config: AppConfig) -> int:
     """Handler for `economist-curator inspect <TARGET>`."""
     target_str = str(args.target)
     if _ISO_DATE_RE.match(target_str) and not Path(target_str).expanduser().is_file():
-        print("Command 'inspect' for saved issue dates is not yet implemented.", file=sys.stderr)
-        return 1
+        store = IssueStore(config.paths.output_dir)
+        try:
+            saved = store.load_issue(target_str)
+        except StoreError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if saved is None:
+            print(
+                f"Error: No saved issue found for {target_str} in {store.issues_dir}",
+                file=sys.stderr,
+            )
+            return 1
+        _print_saved_issue_inspection(
+            saved,
+            min_score=args.min_score,
+            show_all=bool(args.show_all),
+        )
+        return 0
 
     pdf_path = Path(target_str).expanduser()
     try:
@@ -366,10 +645,153 @@ def cmd_inspect(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def cmd_status(args: argparse.Namespace, config: AppConfig) -> int:
-    """Handler for `economist-curator status` (implemented in later phases)."""
-    _ = (args, config)
-    print("Command 'status' is not yet implemented.", file=sys.stderr)
-    return 1
+    """Handler for `economist-curator status`."""
+    _ = args
+    store = IssueStore(config.paths.output_dir)
+    try:
+        saved_issues = store.load_all_issues()
+    except StoreError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    saved_by_date = {issue.issue_date: issue for issue in saved_issues}
+    inbox_issues: list[DiscoveredIssue] = []
+    discovery_errors = []
+
+    inbox_dir = config.paths.inbox_dir
+    if inbox_dir.exists():
+        try:
+            discovery = discover_inbox(inbox_dir)
+            inbox_issues = discovery.issues
+            discovery_errors = discovery.errors
+        except PdfDiscoveryError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    else:
+        print(f"Note: Inbox directory does not exist: {inbox_dir}")
+
+    rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+    state_counts: dict[str, int] = {
+        "completed": 0,
+        "in_progress": 0,
+        "partial_error": 0,
+        "unprocessed": 0,
+        "stale": 0,
+    }
+    seen_saved_dates: set[str] = set()
+    total_selected = 0
+
+    for item in inbox_issues:
+        saved = saved_by_date.get(item.issue_date)
+        if saved is None:
+            state = "unprocessed"
+            state_counts["unprocessed"] += 1
+            rows.append(
+                (
+                    item.issue_date,
+                    state,
+                    str(item.page_count),
+                    "-",
+                    "-",
+                    "-",
+                    "-",
+                    item.filename,
+                )
+            )
+            continue
+
+        seen_saved_dates.add(item.issue_date)
+        if saved.source_sha256 != item.source_sha256:
+            state = "stale(sha)"
+            state_counts["stale"] += 1
+        else:
+            state = saved.status.value
+            state_counts[state] = state_counts.get(state, 0) + 1
+
+        judged_n = sum(1 for a in saved.articles if a.status == ArticleStatus.JUDGED)
+        selected_n = sum(1 for a in saved.articles if a.selected)
+        failed_n = sum(1 for a in saved.articles if a.status == ArticleStatus.FAILED)
+        total_selected += selected_n
+        rows.append(
+            (
+                item.issue_date,
+                state,
+                str(item.page_count),
+                str(len(saved.articles)),
+                str(judged_n),
+                str(selected_n),
+                str(failed_n),
+                item.filename,
+            )
+        )
+
+    for saved in saved_issues:
+        if saved.issue_date in seen_saved_dates:
+            continue
+        state = saved.status.value
+        state_counts[state] = state_counts.get(state, 0) + 1
+        judged_n = sum(1 for a in saved.articles if a.status == ArticleStatus.JUDGED)
+        selected_n = sum(1 for a in saved.articles if a.selected)
+        failed_n = sum(1 for a in saved.articles if a.status == ArticleStatus.FAILED)
+        total_selected += selected_n
+        rows.append(
+            (
+                saved.issue_date,
+                f"{state}*",
+                str(saved.page_count),
+                str(len(saved.articles)),
+                str(judged_n),
+                str(selected_n),
+                str(failed_n),
+                f"{saved.source_filename} (not in inbox)",
+            )
+        )
+
+    rows.sort(key=lambda r: (r[0], r[7]))
+
+    total_usage = TokenUsage()
+    for saved in saved_issues:
+        total_usage = total_usage.add(saved.usage)
+
+    if not rows and not discovery_errors:
+        print("No issues found in inbox or output directory.")
+        return 0
+
+    print(
+        f"{'Issue Date':<12} {'State':<15} {'Pages':>5} {'Arts':>5} "
+        f"{'Judged':>6} {'Selected':>8} {'Failed':>6}  Source"
+    )
+    print("-" * 100)
+    for row in rows:
+        print(
+            f"{row[0]:<12} {row[1]:<15} {row[2]:>5} {row[3]:>5} "
+            f"{row[4]:>6} {row[5]:>8} {row[6]:>6}  {row[7]}"
+        )
+
+    if discovery_errors:
+        print()
+        print(f"Inbox errors ({len(discovery_errors)}):")
+        for failure in discovery_errors:
+            print(f"  {failure.path.name}: {failure.error}")
+
+    print()
+    print(
+        f"Summary: {state_counts['completed']} completed, "
+        f"{state_counts['in_progress']} in_progress, "
+        f"{state_counts['partial_error']} partial_error, "
+        f"{state_counts['unprocessed']} unprocessed"
+        + (f", {state_counts['stale']} stale" if state_counts["stale"] else "")
+        + f" | Total selected: {total_selected}"
+    )
+    total_in = total_usage.stage1_input_tokens + total_usage.stage2_input_tokens
+    total_out = total_usage.stage1_output_tokens + total_usage.stage2_output_tokens
+    print(
+        f"Token usage: "
+        f"Stage 1 {total_usage.stage1_input_tokens:,} in / {total_usage.stage1_output_tokens:,} out | "
+        f"Stage 2 {total_usage.stage2_input_tokens:,} in / {total_usage.stage2_output_tokens:,} out | "
+        f"Total {total_in:,} in / {total_out:,} out"
+    )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
