@@ -8,7 +8,7 @@ from google.genai import types
 import pymupdf
 
 from economist_curator.config import AppConfig
-from economist_curator.judging.client import GeminiClient, LLMCallResult
+from economist_curator.judging.client import LLMCallResult, LLMClient
 from economist_curator.judging.prompts import load_stage2_prompt
 from economist_curator.models import ArticleRecord, Stage2LLMOutput, Stage2Result
 
@@ -32,10 +32,11 @@ def build_stage2_media_parts(
     pdf_pages: Sequence[int],
     *,
     max_pdf_mb: float = 15.0,
-    fallback_dpi: int = 150,
+    fallback_dpi: int = 158,
     jpeg_quality: int = 85,
+    prefer_images: bool = False,
 ) -> tuple[list[types.Part], str]:
-    """Build Stage 2 visual media parts: lossless PDF slice, or 150-DPI JPEG fallback if oversized.
+    """Build Stage 2 visual media parts: 158-DPI JPEG images (OpenRouter) or PDF slice with JPEG fallback (Google).
 
     Returns ``(parts, mode)`` where ``mode`` is ``"pdf"`` or ``"images"``.
     """
@@ -50,17 +51,18 @@ def build_stage2_media_parts(
             f"for document with {total_pages} page(s)"
         )
 
-    slice_doc = pymupdf.open()
-    try:
-        for from_idx, to_idx in _contiguous_zero_based_runs(pdf_pages):
-            slice_doc.insert_pdf(src_doc, from_page=from_idx, to_page=to_idx)
-        slice_bytes = slice_doc.tobytes()
-    finally:
-        slice_doc.close()
+    if not prefer_images:
+        slice_doc = pymupdf.open()
+        try:
+            for from_idx, to_idx in _contiguous_zero_based_runs(pdf_pages):
+                slice_doc.insert_pdf(src_doc, from_page=from_idx, to_page=to_idx)
+            slice_bytes = slice_doc.tobytes()
+        finally:
+            slice_doc.close()
 
-    max_bytes = int(max_pdf_mb * 1024 * 1024)
-    if len(slice_bytes) <= max_bytes:
-        return [types.Part.from_bytes(data=slice_bytes, mime_type="application/pdf")], "pdf"
+        max_bytes = int(max_pdf_mb * 1024 * 1024)
+        if len(slice_bytes) <= max_bytes:
+            return [types.Part.from_bytes(data=slice_bytes, mime_type="application/pdf")], "pdf"
 
     image_parts: list[types.Part] = []
     for pno in pdf_pages:
@@ -77,13 +79,14 @@ def build_stage2_text_prompt(
     issue_date: str,
     shared_page: bool = False,
     media_mode: str = "pdf",
+    image_dpi: int = 158,
     neighbor_headlines: Sequence[str] = (),
 ) -> str:
     """Build target-disambiguation metadata + extracted reading-aid text for Stage 2."""
     media_label = (
         "attached original magazine PDF pages"
         if media_mode == "pdf"
-        else "attached 150-DPI magazine page images"
+        else f"attached {image_dpi}-DPI magazine page images"
     )
     meta_lines = [
         f"issue_date: {issue_date}",
@@ -132,7 +135,7 @@ def build_stage2_text_prompt(
 
 
 def judge_article(
-    client: GeminiClient,
+    client: LLMClient,
     src_doc: pymupdf.Document,
     article: ArticleRecord,
     body_text: str,
@@ -145,10 +148,14 @@ def judge_article(
 ) -> LLMCallResult[Stage2Result]:
     """Run Stage 2 strict multimodal rubric evaluation and compute deterministic total_score."""
     prompt = system_prompt if system_prompt is not None else load_stage2_prompt(config)
+    prefer_images = config.models.provider == "openrouter"
+    image_dpi = config.judging.stage2_image_dpi
     media_parts, media_mode = build_stage2_media_parts(
         src_doc,
         article.resolved_pdf_pages,
         max_pdf_mb=config.judging.max_pdf_mb,
+        fallback_dpi=image_dpi,
+        prefer_images=prefer_images,
     )
     text_prompt = build_stage2_text_prompt(
         article,
@@ -156,6 +163,7 @@ def judge_article(
         issue_date=issue_date,
         shared_page=shared_page,
         media_mode=media_mode,
+        image_dpi=image_dpi,
         neighbor_headlines=neighbor_headlines,
     )
     contents: list[types.Part] = [*media_parts, types.Part.from_text(text=text_prompt)]
@@ -166,6 +174,7 @@ def judge_article(
         response_schema=Stage2LLMOutput,
         system_instruction=prompt,
         temperature=config.judging.temperature,
+        reasoning_effort=config.models.stage2_reasoning_effort,
     )
     stage2_result = llm_res.parsed.to_stage2_result()
     return LLMCallResult(

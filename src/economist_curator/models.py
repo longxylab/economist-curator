@@ -325,6 +325,7 @@ class ArticleRecord(BaseModel):
 class ConfigSnapshot(BaseModel):
     """Snapshot of judging settings recorded inside each per-issue JSON."""
 
+    provider: str | None = None
     stage1_model: str
     stage2_model: str
     stage1_cutoff: float

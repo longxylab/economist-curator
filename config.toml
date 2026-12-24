@@ -1,0 +1,27 @@
+[paths]
+inbox_dir = "~/Desktop/Economists_inbox"
+output_dir = "~/Desktop/The-Economist"
+
+[models]
+# Active LLM backend: "openrouter" (real-time API only, no Batch API) or "google".
+provider = "openrouter"
+stage1 = "openai/gpt-6-luna"
+stage2 = "anthropic/claude-sonnet-5.6"
+
+[judging]
+stage1_cutoff = 7.5
+threshold = 9.0
+concurrency = 3
+temperature = 0.2
+max_pdf_mb = 15.0
+stage2_image_dpi = 158
+stage1_prompt_file = ""
+stage2_prompt_file = ""
+
+[sections]
+exclude = [
+  "The world this week",
+  "Letters",
+  "Economic & financial indicators",
+  "Crossword",
+]

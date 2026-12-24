@@ -22,6 +22,8 @@ class TestCliParser:
                 "/tmp/out",
                 "--config",
                 "/tmp/custom.toml",
+                "--provider",
+                "google",
                 "--force",
                 "--dry-run",
                 "--stage1-only",
@@ -37,6 +39,7 @@ class TestCliParser:
         assert args.target == "/tmp/issue.pdf"
         assert args.output == Path("/tmp/out")
         assert args.config == Path("/tmp/custom.toml")
+        assert args.provider == "google"
         assert args.force is True
         assert args.dry_run is True
         assert args.stage1_only is True
@@ -51,6 +54,7 @@ class TestCliParser:
         assert args.target is None
         assert args.output is None
         assert args.config is None
+        assert args.provider is None
         assert args.force is False
         assert args.dry_run is False
         assert args.stage1_only is False
@@ -216,14 +220,23 @@ class TestCliRuntimeConfigAndDispatch:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.chdir(tmp_path)
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
-        code = cli.main(["run", "--config", str(cfg_file)])
-        assert code == 1
-        err = capsys.readouterr().err
-        assert "gemini_api_key" in err.lower()
+
+        # Default provider is OpenRouter -> requires OPENROUTER_API_KEY
+        code_or = cli.main(["run", "--config", str(cfg_file)])
+        assert code_or == 1
+        err_or = capsys.readouterr().err
+        assert "openrouter_api_key" in err_or.lower()
+
+        # Google provider still requires GEMINI_API_KEY
+        code_g = cli.main(["run", "--provider", "google", "--config", str(cfg_file)])
+        assert code_g == 1
+        err_g = capsys.readouterr().err
+        assert "gemini_api_key" in err_g.lower()
 
     def test_package_exposes_main_entrypoint(self) -> None:
         assert economist_curator.main is cli.main
@@ -956,13 +969,164 @@ class TestPhase4SequentialRunCli:
 
         return _MockSDK()
 
+    def _make_mock_openrouter_sdk(
+        self, *, fail_headline: str | None = None, select_none: bool = False
+    ):
+        from types import SimpleNamespace
+        import httpx2
+        import openai
+
+        class _Resp:
+            def __init__(self, text: str, inp: int, outp: int) -> None:
+                self.choices = [SimpleNamespace(message=SimpleNamespace(content=text))]
+                self.usage = SimpleNamespace(prompt_tokens=inp, completion_tokens=outp)
+
+        class _MockOpenRouterSDK:
+            def __init__(self) -> None:
+                self.stage1_calls: list[dict[str, object]] = []
+                self.stage2_calls: list[dict[str, object]] = []
+                self.toc_calls: list[dict[str, object]] = []
+                self.failed_once = False
+                self.chat = SimpleNamespace(completions=self)
+
+            def create(self, **kwargs: object):
+                model = str(kwargs["model"])
+                messages = kwargs["messages"]
+                assert isinstance(messages, list)
+                user_content = messages[-1]["content"]
+                rf = kwargs.get("response_format", {})
+                assert isinstance(rf, dict)
+                schema_name = rf.get("json_schema", {}).get("name", "")
+
+                if schema_name == "TocFallbackResult":
+                    assert isinstance(user_content, list)
+                    self.toc_calls.append(dict(kwargs))
+                    return _Resp(
+                        '{"entries": ['
+                        '{"section": "Leaders", "toc_label": "Big idea", "printed_start_page": 9, "is_supplement": false}'
+                        "]}",
+                        300,
+                        40,
+                    )
+
+                if schema_name == "Stage1Result":
+                    assert model == "openai/gpt-6-luna"
+                    assert isinstance(user_content, str)
+                    self.stage1_calls.append(dict(kwargs))
+                    if (
+                        fail_headline
+                        and f"Extracted headline: {fail_headline}" in user_content
+                        and not self.failed_once
+                    ):
+                        self.failed_once = True
+                        req = httpx2.Request(
+                            "POST", "https://openrouter.ai/api/v1/chat/completions"
+                        )
+                        resp = httpx2.Response(400, request=req)
+                        raise openai.BadRequestError(
+                            "simulated failure",
+                            response=resp,
+                            body={"error": {"message": "simulated failure"}},
+                        )
+                    if "Extracted headline: Surveying the surveys" in user_content:
+                        return _Resp(
+                            '{"confirmed_headline": "Surveying the surveys", '
+                            '"article_type": "data_analysis", "preliminary_score": 8.5, '
+                            '"pass_to_stage2": true, "signals": ["dataset"], '
+                            '"triage_reason": "跨国选举数据集。"}',
+                            500,
+                            60,
+                        )
+                    if "Extracted headline: Billion-dollar baby" in user_content:
+                        return _Resp(
+                            '{"confirmed_headline": "Billion-dollar baby", '
+                            '"article_type": "investigation", "preliminary_score": 8.0, '
+                            '"pass_to_stage2": true, "signals": ["case study"], '
+                            '"triage_reason": "深度商业拆解。"}',
+                            450,
+                            55,
+                        )
+                    return _Resp(
+                        '{"confirmed_headline": "Routine article", '
+                        '"article_type": "news", "preliminary_score": 6.0, '
+                        '"pass_to_stage2": false, "signals": [], '
+                        '"triage_reason": "常规报道。"}',
+                        300,
+                        40,
+                    )
+
+                if schema_name == "Stage2LLMOutput":
+                    assert model == "anthropic/claude-sonnet-5.6"
+                    assert "temperature" not in kwargs
+                    assert kwargs.get("extra_body") == {"reasoning": {"effort": "low"}}
+                    assert isinstance(user_content, list)
+                    jpeg_blocks = [
+                        b
+                        for b in user_content
+                        if b.get("type") == "image_url"
+                        and str(b.get("image_url", {}).get("url", "")).startswith(
+                            "data:image/jpeg;base64,"
+                        )
+                    ]
+                    assert len(jpeg_blocks) >= 1
+                    text_body = "\n".join(
+                        str(b.get("text", ""))
+                        for b in user_content
+                        if b.get("type") == "text"
+                    )
+                    assert "158-DPI" in text_body
+                    self.stage2_calls.append({"kwargs": dict(kwargs), "text": text_body})
+                    if select_none:
+                        return _Resp(
+                            '{"confirmed_headline": "Good but not 9+", '
+                            '"scores": {"info_gain": 2.5, "evidence_argument": 2.5, '
+                            '"long_term_value": 1.5, "reading_roi": 1.5}, '
+                            '"has_irreplaceable_strength": false, '
+                            '"standout_strength": "叙事清晰。", '
+                            '"main_weakness": "缺少一手实证数据。", '
+                            '"worth_full_read": true, '
+                            '"recommendation_reason": "背景梳理清楚但不够稀缺。"}',
+                            2000,
+                            180,
+                        )
+                    if "target_headline: Surveying the surveys" in text_body:
+                        return _Resp(
+                            '{"confirmed_headline": "Surveying the surveys", '
+                            '"confirmed_printed_pages": "71-73", '
+                            '"scores": {"info_gain": 3.0, "evidence_argument": 3.0, '
+                            '"long_term_value": 2.0, "reading_roi": 1.5}, '
+                            '"has_irreplaceable_strength": true, '
+                            '"standout_strength": "49国469场选举量化拆解三类民调误差。", '
+                            '"main_weakness": "对发展中国家民调失效机制讨论简略。", '
+                            '"worth_full_read": true, '
+                            '"recommendation_reason": "用49国469场选举拆解民调误差、投票率估计和胜负预测误差。"}',
+                            3200,
+                            220,
+                        )
+                    return _Resp(
+                        '{"confirmed_headline": "Billion-dollar baby", '
+                        '"scores": {"info_gain": 2.5, "evidence_argument": 2.5, '
+                        '"long_term_value": 2.0, "reading_roi": 1.5}, '
+                        '"has_irreplaceable_strength": true, '
+                        '"standout_strength": "产业案例细致。", '
+                        '"main_weakness": "跨市场验证不足。", '
+                        '"worth_full_read": true, '
+                        '"recommendation_reason": "梳理单家公司商业扩张路径。"}',
+                        2800,
+                        190,
+                    )
+
+                raise AssertionError(f"Unexpected schema {schema_name}")
+
+        return _MockOpenRouterSDK()
+
     def test_sequential_run_screens_judges_exports_and_skips_completed(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from economist_curator.judging.client import GeminiClient
+        from economist_curator.judging.client import OpenRouterClient
         from economist_curator.storage.store import IssueStore
 
         inbox = tmp_path / "inbox"
@@ -974,15 +1138,15 @@ class TestPhase4SequentialRunCli:
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
 
-        mock_sdk = self._make_mock_sdk()
-        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        mock_sdk = self._make_mock_openrouter_sdk()
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
-            "create_gemini_client",
-            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+            "create_llm_client",
+            lambda cfg: OpenRouterClient(sdk_client=mock_sdk),
         )
 
-        # First run: full sequential pipeline
+        # First run: full sequential pipeline via OpenRouter
         code = cli.main(
             [
                 "run",
@@ -996,8 +1160,8 @@ class TestPhase4SequentialRunCli:
         assert code == 0
         out = capsys.readouterr().out
         assert "2026-11-14" in out
-        assert "Stage 1" in out
-        assert "Stage 2" in out
+        assert "openai/gpt-6-luna" in out
+        assert "anthropic/claude-sonnet-5.6" in out
         assert "1 selected" in out
 
         # Stage 1 called for all included articles; Stage 2 ONLY for the 2 candidates
@@ -1017,6 +1181,9 @@ class TestPhase4SequentialRunCli:
         saved = store.load_issue("2026-11-14")
         assert saved is not None
         assert saved.status.value == "completed"
+        assert saved.config_snapshot.provider == "openrouter"
+        assert saved.config_snapshot.stage1_model == "openai/gpt-6-luna"
+        assert saved.config_snapshot.stage2_model == "anthropic/claude-sonnet-5.6"
         assert saved.usage.stage1_input_tokens > 0
         assert saved.usage.stage2_input_tokens == 6000
 
@@ -1043,7 +1210,7 @@ class TestPhase4SequentialRunCli:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from economist_curator.judging.client import GeminiClient
+        from economist_curator.judging.client import OpenRouterClient
         from economist_curator.storage.store import IssueStore
 
         inbox = tmp_path / "inbox"
@@ -1055,12 +1222,12 @@ class TestPhase4SequentialRunCli:
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
 
-        mock_sdk = self._make_mock_sdk()
-        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        mock_sdk = self._make_mock_openrouter_sdk()
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
-            "create_gemini_client",
-            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+            "create_llm_client",
+            lambda cfg: OpenRouterClient(sdk_client=mock_sdk),
         )
 
         # Stage 1 only
@@ -1106,7 +1273,7 @@ class TestPhase4SequentialRunCli:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from economist_curator.judging.client import GeminiClient
+        from economist_curator.judging.client import OpenRouterClient
         from economist_curator.storage.store import IssueStore
 
         inbox = tmp_path / "inbox"
@@ -1118,12 +1285,12 @@ class TestPhase4SequentialRunCli:
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
 
-        mock_sdk = self._make_mock_sdk(fail_headline="Surveying the surveys")
-        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        mock_sdk = self._make_mock_openrouter_sdk(fail_headline="Surveying the surveys")
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
-            "create_gemini_client",
-            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+            "create_llm_client",
+            lambda cfg: OpenRouterClient(sdk_client=mock_sdk),
         )
 
         # First run: Surveying the surveys fails in Stage 1; rest complete & checkpoint
@@ -1156,7 +1323,7 @@ class TestPhase4SequentialRunCli:
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from economist_curator.judging.client import GeminiClient
+        from economist_curator.judging.client import OpenRouterClient
 
         inbox = tmp_path / "inbox"
         inbox.mkdir()
@@ -1168,22 +1335,22 @@ class TestPhase4SequentialRunCli:
         cfg_file.write_text("", encoding="utf-8")
 
         # First run selects 1 article
-        sdk_select = self._make_mock_sdk(select_none=False)
-        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        sdk_select = self._make_mock_openrouter_sdk(select_none=False)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
-            "create_gemini_client",
-            lambda cfg: GeminiClient(sdk_client=sdk_select),
+            "create_llm_client",
+            lambda cfg: OpenRouterClient(sdk_client=sdk_select),
         )
         assert cli.main(["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]) == 0
         assert (out_dir / "Surveying the surveys.pdf").is_file()
 
         # Re-run with --force where 0 articles qualify -> completes cleanly & prunes stale PDF
-        sdk_zero = self._make_mock_sdk(select_none=True)
+        sdk_zero = self._make_mock_openrouter_sdk(select_none=True)
         monkeypatch.setattr(
             cli,
-            "create_gemini_client",
-            lambda cfg: GeminiClient(sdk_client=sdk_zero),
+            "create_llm_client",
+            lambda cfg: OpenRouterClient(sdk_client=sdk_zero),
         )
         assert (
             cli.main(
@@ -1199,7 +1366,7 @@ class TestPhase4SequentialRunCli:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         import pymupdf
-        from economist_curator.judging.client import GeminiClient
+        from economist_curator.judging.client import OpenRouterClient
 
         # Build minimal PDF whose Contents page has non-standard layout (<15 heuristic entries)
         inbox = tmp_path / "inbox"
@@ -1226,18 +1393,64 @@ class TestPhase4SequentialRunCli:
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
 
-        mock_sdk = self._make_mock_sdk(select_none=True)
-        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        mock_sdk = self._make_mock_openrouter_sdk(select_none=True)
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
-            "create_gemini_client",
-            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+            "create_llm_client",
+            lambda cfg: OpenRouterClient(sdk_client=mock_sdk),
         )
 
         code = cli.main(["run", str(pdf_path), "--output", str(out_dir), "--config", str(cfg_file)])
         assert code == 0
         assert len(mock_sdk.toc_calls) == 1
         assert len(mock_sdk.stage1_calls) == 1
+
+    def test_google_provider_path_remains_intact_via_cli(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from economist_curator.judging.client import GeminiClient
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text('[models]\nprovider = "google"\n', encoding="utf-8")
+
+        mock_google_sdk = self._make_mock_sdk()
+        monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=mock_google_sdk),
+        )
+
+        code = cli.main(
+            [
+                "run",
+                str(pdf),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        assert len(mock_google_sdk.stage1_calls) >= 10
+        assert len(mock_google_sdk.stage2_calls) == 2
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+
+        saved = IssueStore(out_dir).load_issue("2026-11-14")
+        assert saved is not None
+        assert saved.config_snapshot.provider == "google"
+        assert saved.config_snapshot.stage1_model == "gemini-2.5-flash"
+        assert saved.config_snapshot.stage2_model == "gemini-2.5-pro"
 
 
 

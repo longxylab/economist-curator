@@ -1,4 +1,4 @@
-"""Unit tests for config.toml, .env, and GEMINI_API_KEY loading."""
+"""Unit tests for config.toml, .env, provider defaults, and API key loading."""
 
 from __future__ import annotations
 
@@ -25,13 +25,17 @@ class TestConfigSearchOrderAndDefaults:
         assert cfg.config_source is None
         assert cfg.paths.inbox_dir == Path("~/Desktop/Economists_inbox").expanduser()
         assert cfg.paths.output_dir == Path("~/Desktop/The-Economist").expanduser()
-        assert cfg.models.stage1 == "gemini-2.5-flash"
-        assert cfg.models.stage2 == "gemini-2.5-pro"
+        assert cfg.models.provider == "openrouter"
+        assert cfg.models.stage1 == "openai/gpt-6-luna"
+        assert cfg.models.stage2 == "anthropic/claude-sonnet-5.6"
+        assert cfg.models.openrouter_base_url == "https://openrouter.ai/api/v1"
+        assert cfg.models.stage2_reasoning_effort == "low"
         assert cfg.judging.stage1_cutoff == 7.5
         assert cfg.judging.threshold == 9.0
         assert cfg.judging.concurrency == 3
         assert cfg.judging.temperature == 0.2
         assert cfg.judging.max_pdf_mb == 15.0
+        assert cfg.judging.stage2_image_dpi == 158
         assert cfg.judging.stage1_prompt_file == ""
         assert cfg.judging.stage2_prompt_file == ""
         assert cfg.sections.exclude == [
@@ -40,7 +44,43 @@ class TestConfigSearchOrderAndDefaults:
             "Economic & financial indicators",
             "Crossword",
         ]
+        assert cfg.openrouter_api_key is None
         assert cfg.gemini_api_key is None
+
+    def test_repo_root_config_toml_configures_openrouter(self) -> None:
+        repo_cfg = Path(__file__).resolve().parent.parent / "config.toml"
+        assert repo_cfg.is_file()
+        cfg = load_config(config_path=repo_cfg, environ={})
+        assert cfg.models.provider == "openrouter"
+        assert cfg.models.stage1 == "openai/gpt-6-luna"
+        assert cfg.models.stage2 == "anthropic/claude-sonnet-5.6"
+        assert cfg.models.openrouter_base_url == "https://openrouter.ai/api/v1"
+        assert cfg.models.stage2_reasoning_effort == "low"
+        assert cfg.judging.stage2_image_dpi == 158
+
+    def test_google_provider_defaults_models_when_unspecified(self, tmp_path: Path) -> None:
+        google_toml = tmp_path / "google.toml"
+        google_toml.write_text('[models]\nprovider = "google"\n', encoding="utf-8")
+        cfg = load_config(config_path=google_toml, cwd=tmp_path, environ={})
+        assert cfg.models.provider == "google"
+        assert cfg.models.stage1 == "gemini-2.5-flash"
+        assert cfg.models.stage2 == "gemini-2.5-pro"
+
+        custom_google = tmp_path / "google_custom.toml"
+        custom_google.write_text(
+            '[models]\nprovider = "google"\nstage1 = "gemini-2.5-flash-lite"\n',
+            encoding="utf-8",
+        )
+        cfg_custom = load_config(config_path=custom_google, cwd=tmp_path, environ={})
+        assert cfg_custom.models.provider == "google"
+        assert cfg_custom.models.stage1 == "gemini-2.5-flash-lite"
+        assert cfg_custom.models.stage2 == "gemini-2.5-pro"
+
+    def test_invalid_provider_raises_config_error(self, tmp_path: Path) -> None:
+        bad_provider = tmp_path / "bad_provider.toml"
+        bad_provider.write_text('[models]\nprovider = "unknown"\n', encoding="utf-8")
+        with pytest.raises(ConfigError):
+            load_config(config_path=bad_provider, cwd=tmp_path, environ={})
 
     def test_search_order_explicit_beats_cwd_beats_user_config(self, tmp_path: Path) -> None:
         user_cfg = tmp_path / "user.toml"
@@ -60,7 +100,7 @@ class TestConfigSearchOrderAndDefaults:
         c_user = load_config(cwd=empty_cwd, user_config_path=user_cfg, environ={})
         assert c_user.config_source == user_cfg
         assert c_user.models.stage1 == "user-flash"
-        assert c_user.models.stage2 == "gemini-2.5-pro"  # partial override preserves defaults
+        assert c_user.models.stage2 == "anthropic/claude-sonnet-5.6"  # partial override preserves defaults
 
         # 2. ./config.toml beats ~/.config/economist-curator/config.toml
         c_cwd = load_config(cwd=cwd_dir, user_config_path=user_cfg, environ={})
@@ -101,11 +141,17 @@ class TestConfigSearchOrderAndDefaults:
             load_config(config_path=typo_toml, cwd=tmp_path, environ={})
 
     def test_api_key_in_config_toml_is_rejected(self, tmp_path: Path) -> None:
-        leaked_toml = tmp_path / "leaked.toml"
-        leaked_toml.write_text('gemini_api_key = "do-not-put-here"\n', encoding="utf-8")
+        leaked_gemini = tmp_path / "leaked_gemini.toml"
+        leaked_gemini.write_text('gemini_api_key = "do-not-put-here"\n', encoding="utf-8")
 
         with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
-            load_config(config_path=leaked_toml, cwd=tmp_path, environ={})
+            load_config(config_path=leaked_gemini, cwd=tmp_path, environ={})
+
+        leaked_openrouter = tmp_path / "leaked_openrouter.toml"
+        leaked_openrouter.write_text('openrouter_api_key = "sk-or-secret"\n', encoding="utf-8")
+
+        with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
+            load_config(config_path=leaked_openrouter, cwd=tmp_path, environ={})
 
     def test_invalid_config_values_raise_config_error(self, tmp_path: Path) -> None:
         bad_vals = tmp_path / "bad_vals.toml"
@@ -173,33 +219,47 @@ class TestDotenvAndApiKey:
 
     def test_env_var_takes_precedence_over_dotenv(self, tmp_path: Path) -> None:
         env_file = tmp_path / ".env"
-        env_file.write_text("GEMINI_API_KEY=from-dotenv\n", encoding="utf-8")
+        env_file.write_text(
+            "OPENROUTER_API_KEY=or-from-dotenv\nGEMINI_API_KEY=gem-from-dotenv\n",
+            encoding="utf-8",
+        )
 
         cfg_from_dotenv = load_config(
             cwd=tmp_path,
             user_config_path=tmp_path / "none.toml",
             environ={},
         )
-        assert cfg_from_dotenv.require_api_key() == "from-dotenv"
+        assert cfg_from_dotenv.require_api_key() == "or-from-dotenv"
+        assert cfg_from_dotenv.require_api_key("google") == "gem-from-dotenv"
 
         cfg_from_env = load_config(
             cwd=tmp_path,
             user_config_path=tmp_path / "none.toml",
-            environ={"GEMINI_API_KEY": "from-process-env"},
+            environ={
+                "OPENROUTER_API_KEY": "or-from-process-env",
+                "GEMINI_API_KEY": "gem-from-process-env",
+            },
         )
-        assert cfg_from_env.require_api_key() == "from-process-env"
+        assert cfg_from_env.require_api_key() == "or-from-process-env"
+        assert cfg_from_env.require_api_key("google") == "gem-from-process-env"
 
     def test_api_key_is_never_leaked_in_repr_str_or_dump(self, tmp_path: Path) -> None:
-        secret = "AIzaSySuperSecretKeyValue12345"
+        gem_secret = "AIzaSySuperSecretKeyValue12345"
+        or_secret = "sk-or-v1-SuperSecretOpenRouterKey98765"
         cfg = load_config(
             cwd=tmp_path,
             user_config_path=tmp_path / "none.toml",
-            environ={"GEMINI_API_KEY": secret},
+            environ={
+                "GEMINI_API_KEY": gem_secret,
+                "OPENROUTER_API_KEY": or_secret,
+            },
         )
-        assert secret not in repr(cfg)
-        assert secret not in str(cfg)
-        assert secret not in cfg.model_dump_json()
+        for secret in (gem_secret, or_secret):
+            assert secret not in repr(cfg)
+            assert secret not in str(cfg)
+            assert secret not in cfg.model_dump_json()
         assert "gemini_api_key" not in cfg.model_dump()
+        assert "openrouter_api_key" not in cfg.model_dump()
 
     def test_require_api_key_raises_when_missing(self, tmp_path: Path) -> None:
         cfg = load_config(
@@ -207,8 +267,12 @@ class TestDotenvAndApiKey:
             user_config_path=tmp_path / "none.toml",
             environ={},
         )
-        with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
+        with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
             cfg.require_api_key()
+
+        google_cfg = cfg.with_overrides(provider="google")
+        with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
+            google_cfg.require_api_key()
 
 
 class TestOverridesAndSnapshot:
@@ -230,10 +294,17 @@ class TestOverridesAndSnapshot:
         assert updated.judging.threshold == 8.5
 
         snap = updated.to_config_snapshot()
+        assert snap.provider == "openrouter"
         assert snap.stage1_model == "custom-flash"
         assert snap.stage2_model == "custom-pro"
         assert snap.threshold == 8.5
         assert snap.stage1_cutoff == 7.5
+
+        google_switched = cfg.with_overrides(provider="google")
+        assert google_switched.models.provider == "google"
+        assert google_switched.models.stage1 == "gemini-2.5-flash"
+        assert google_switched.models.stage2 == "gemini-2.5-pro"
+        assert google_switched.to_config_snapshot().provider == "google"
 
         with pytest.raises(ConfigError):
             cfg.with_overrides(concurrency=0)

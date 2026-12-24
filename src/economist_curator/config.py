@@ -7,11 +7,32 @@ import math
 import os
 from pathlib import Path
 import tomllib
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from economist_curator.models import ConfigSnapshot
+
+ProviderName = Literal["openrouter", "google"]
+ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max"]
+
+DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_STAGE1_MODELS: dict[str, str] = {
+    "openrouter": "openai/gpt-6-luna",
+    "google": "gemini-2.5-flash",
+}
+DEFAULT_STAGE2_MODELS: dict[str, str] = {
+    "openrouter": "anthropic/claude-sonnet-5.6",
+    "google": "gemini-2.5-pro",
+}
 
 DEFAULT_EXCLUDED_SECTIONS: tuple[str, ...] = (
     "The world this week",
@@ -20,7 +41,9 @@ DEFAULT_EXCLUDED_SECTIONS: tuple[str, ...] = (
     "Crossword",
 )
 
-_FORBIDDEN_TOML_TOP_LEVEL_KEYS = frozenset({"config_source", "gemini_api_key"})
+_FORBIDDEN_TOML_TOP_LEVEL_KEYS = frozenset(
+    {"config_source", "gemini_api_key", "openrouter_api_key"}
+)
 
 
 class ConfigError(Exception):
@@ -56,12 +79,15 @@ class PathsConfig(BaseModel):
 
 
 class ModelsConfig(BaseModel):
-    """Gemini model IDs for Stage 1 screening and Stage 2 strict rubric judging."""
+    """Active LLM provider and model IDs for Stage 1 screening and Stage 2 judging."""
 
     model_config = ConfigDict(extra="forbid")
 
-    stage1: str = "gemini-2.5-flash"
-    stage2: str = "gemini-2.5-pro"
+    provider: ProviderName = "openrouter"
+    stage1: str = DEFAULT_STAGE1_MODELS["openrouter"]
+    stage2: str = DEFAULT_STAGE2_MODELS["openrouter"]
+    openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL
+    stage2_reasoning_effort: ReasoningEffort | None = "low"
 
     @field_validator("stage1", "stage2")
     @classmethod
@@ -70,6 +96,22 @@ class ModelsConfig(BaseModel):
         if not cleaned:
             raise ValueError("Model ID must be a non-empty string")
         return cleaned
+
+    @field_validator("openrouter_base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str) -> str:
+        cleaned = value.strip().rstrip("/")
+        if not cleaned or not (cleaned.startswith("https://") or cleaned.startswith("http://")):
+            raise ValueError("openrouter_base_url must be a valid http(s) URL")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _apply_provider_model_defaults(self) -> ModelsConfig:
+        if "stage1" not in self.model_fields_set:
+            self.stage1 = DEFAULT_STAGE1_MODELS[self.provider]
+        if "stage2" not in self.model_fields_set:
+            self.stage2 = DEFAULT_STAGE2_MODELS[self.provider]
+        return self
 
 
 class JudgingConfig(BaseModel):
@@ -82,6 +124,7 @@ class JudgingConfig(BaseModel):
     concurrency: int = Field(default=3, ge=1)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     max_pdf_mb: float = Field(default=15.0, gt=0.0)
+    stage2_image_dpi: int = Field(default=158, ge=72, le=300)
     stage1_prompt_file: str = ""
     stage2_prompt_file: str = ""
 
@@ -91,6 +134,7 @@ class JudgingConfig(BaseModel):
         "concurrency",
         "temperature",
         "max_pdf_mb",
+        "stage2_image_dpi",
         mode="before",
     )
     @classmethod
@@ -140,25 +184,37 @@ class AppConfig(BaseModel):
     sections: SectionsConfig = Field(default_factory=SectionsConfig)
 
     config_source: Path | None = Field(default=None, exclude=True)
+    openrouter_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     gemini_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
 
-    def require_api_key(self) -> str:
-        """Return the configured GEMINI_API_KEY or raise ConfigError."""
-        if self.gemini_api_key is None:
+    def require_api_key(self, provider: ProviderName | None = None) -> str:
+        """Return the configured API key for the active (or specified) provider."""
+        target = provider or self.models.provider
+        if target == "openrouter":
+            secret = self.openrouter_api_key
+            env_name = "OPENROUTER_API_KEY"
+        elif target == "google":
+            secret = self.gemini_api_key
+            env_name = "GEMINI_API_KEY"
+        else:  # pragma: no cover - guarded by Literal validation
+            raise ConfigError(f"Unsupported LLM provider: {target!r}")
+
+        if secret is None:
             raise ConfigError(
-                "GEMINI_API_KEY is not configured. Set the GEMINI_API_KEY environment "
-                "variable or add GEMINI_API_KEY=... to a local .env file."
+                f"{env_name} is not configured. Set the {env_name} environment "
+                f"variable or add {env_name}=... to a local .env file."
             )
-        value = self.gemini_api_key.get_secret_value().strip()
+        value = secret.get_secret_value().strip()
         if not value:
             raise ConfigError(
-                "GEMINI_API_KEY is empty. Set a valid key in the environment or .env file."
+                f"{env_name} is empty. Set a valid key in the environment or .env file."
             )
         return value
 
     def to_config_snapshot(self) -> ConfigSnapshot:
         """Build a ConfigSnapshot suitable for persisting in per-issue JSON."""
         return ConfigSnapshot(
+            provider=self.models.provider,
             stage1_model=self.models.stage1,
             stage2_model=self.models.stage2,
             stage1_cutoff=self.judging.stage1_cutoff,
@@ -170,6 +226,7 @@ class AppConfig(BaseModel):
         *,
         inbox_dir: Path | str | None = None,
         output_dir: Path | str | None = None,
+        provider: str | None = None,
         stage1_model: str | None = None,
         stage2_model: str | None = None,
         concurrency: int | None = None,
@@ -182,6 +239,20 @@ class AppConfig(BaseModel):
             data["paths"]["inbox_dir"] = Path(inbox_dir)
         if output_dir is not None:
             data["paths"]["output_dir"] = Path(output_dir)
+        if provider is not None:
+            old_provider = self.models.provider
+            data["models"]["provider"] = provider
+            if provider != old_provider:
+                if (
+                    stage1_model is None
+                    and self.models.stage1 == DEFAULT_STAGE1_MODELS.get(old_provider)
+                ):
+                    data["models"].pop("stage1", None)
+                if (
+                    stage2_model is None
+                    and self.models.stage2 == DEFAULT_STAGE2_MODELS.get(old_provider)
+                ):
+                    data["models"].pop("stage2", None)
         if stage1_model is not None:
             data["models"]["stage1"] = stage1_model
         if stage2_model is not None:
@@ -199,6 +270,7 @@ class AppConfig(BaseModel):
             raise ConfigError(f"Invalid configuration override: {exc}") from exc
 
         updated.config_source = self.config_source
+        updated.openrouter_api_key = self.openrouter_api_key
         updated.gemini_api_key = self.gemini_api_key
         return updated
 
@@ -237,23 +309,50 @@ def parse_dotenv(path: Path) -> dict[str, str]:
     return result
 
 
+def _resolve_env_key(
+    env_var: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
+    """Resolve an API key from environment variables first, then .env files."""
+    env = os.environ if environ is None else environ
+    env_key = env.get(env_var, "").strip()
+    if env_key:
+        return env_key
+
+    for dotenv_file in dotenv_paths or ():
+        parsed = parse_dotenv(dotenv_file)
+        file_key = parsed.get(env_var, "").strip()
+        if file_key:
+            return file_key
+    return None
+
+
+def resolve_openrouter_api_key(
+    *,
+    environ: Mapping[str, str] | None = None,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
+    """Resolve OPENROUTER_API_KEY from environment variables first, then .env files."""
+    return _resolve_env_key(
+        "OPENROUTER_API_KEY",
+        environ=environ,
+        dotenv_paths=dotenv_paths,
+    )
+
+
 def resolve_gemini_api_key(
     *,
     environ: Mapping[str, str] | None = None,
     dotenv_paths: Sequence[Path] | None = None,
 ) -> str | None:
     """Resolve GEMINI_API_KEY from environment variables first, then .env files."""
-    env = os.environ if environ is None else environ
-    env_key = env.get("GEMINI_API_KEY", "").strip()
-    if env_key:
-        return env_key
-
-    for dotenv_file in dotenv_paths or ():
-        parsed = parse_dotenv(dotenv_file)
-        file_key = parsed.get("GEMINI_API_KEY", "").strip()
-        if file_key:
-            return file_key
-    return None
+    return _resolve_env_key(
+        "GEMINI_API_KEY",
+        environ=environ,
+        dotenv_paths=dotenv_paths,
+    )
 
 
 def _default_user_config_path() -> Path:
@@ -311,7 +410,7 @@ def load_config(
             joined = ", ".join(sorted(forbidden))
             raise ConfigError(
                 f"Disallowed top-level key(s) in {selected_source}: {joined}. "
-                "Store GEMINI_API_KEY in the environment or .env instead."
+                "Store OPENROUTER_API_KEY and GEMINI_API_KEY in the environment or .env instead."
             )
 
     try:
@@ -328,7 +427,11 @@ def load_config(
         if selected_source is not None and selected_source.parent != resolved_cwd:
             dotenv_candidates.append(selected_source.parent / ".env")
 
-    api_key = resolve_gemini_api_key(environ=environ, dotenv_paths=dotenv_candidates)
+    openrouter_key = resolve_openrouter_api_key(
+        environ=environ, dotenv_paths=dotenv_candidates
+    )
+    gemini_key = resolve_gemini_api_key(environ=environ, dotenv_paths=dotenv_candidates)
     config.config_source = selected_source
-    config.gemini_api_key = SecretStr(api_key) if api_key else None
+    config.openrouter_api_key = SecretStr(openrouter_key) if openrouter_key else None
+    config.gemini_api_key = SecretStr(gemini_key) if gemini_key else None
     return config

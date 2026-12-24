@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from google.genai import types
@@ -10,7 +12,7 @@ import pymupdf
 import pytest
 
 from economist_curator.config import AppConfig, JudgingConfig, ModelsConfig
-from economist_curator.judging.client import GeminiClient
+from economist_curator.judging.client import GeminiClient, OpenRouterClient
 from economist_curator.judging.stage1 import (
     build_stage1_payload,
     extract_toc_with_llm,
@@ -115,7 +117,13 @@ class TestStage1Screening:
             ]
         )
         client = GeminiClient(sdk_client=sdk)
-        cfg = AppConfig(models=ModelsConfig(stage1="gemini-2.5-flash", stage2="gemini-2.5-pro"))
+        cfg = AppConfig(
+            models=ModelsConfig(
+                provider="google",
+                stage1="gemini-2.5-flash",
+                stage2="gemini-2.5-pro",
+            )
+        )
 
         res = screen_article(
             client,
@@ -326,7 +334,11 @@ class TestStage2MultimodalJudge:
         )
         client = GeminiClient(sdk_client=sdk)
         cfg = AppConfig(
-            models=ModelsConfig(stage1="gemini-2.5-flash", stage2="gemini-2.5-pro"),
+            models=ModelsConfig(
+                provider="google",
+                stage1="gemini-2.5-flash",
+                stage2="gemini-2.5-pro",
+            ),
             judging=JudgingConfig(threshold=9.0, max_pdf_mb=15.0),
         )
 
@@ -405,3 +417,164 @@ class TestStage2MultimodalJudge:
         )
         assert "Meet the hachikin" in s2_payload
         assert "SHARED PAGE WARNING" in s2_payload
+
+
+class _RecordingOpenAISDK:
+    def __init__(self, responses: list[str]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+        self.chat = SimpleNamespace(completions=self)
+
+    def create(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        text = self._responses.pop(0)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+            usage=SimpleNamespace(prompt_tokens=1200, completion_tokens=160),
+        )
+
+
+class TestOpenRouterStage1AndStage2:
+    def test_openrouter_stage1_sends_text_only_with_gpt6_luna(self) -> None:
+        article = _make_sample_article()
+        sdk = _RecordingOpenAISDK(
+            [
+                '{"confirmed_headline": "Surveying the surveys", '
+                '"article_type": "data_analysis", '
+                '"preliminary_score": 8.5, '
+                '"pass_to_stage2": true, '
+                '"signals": ["49-country dataset"], '
+                '"triage_reason": "跨国选举数据集分析。"}'
+            ]
+        )
+        client = OpenRouterClient(sdk_client=sdk)
+        cfg = AppConfig()
+
+        res = screen_article(
+            client,
+            article,
+            "Body text here.",
+            issue_date="2026-11-14",
+            config=cfg,
+        )
+        assert isinstance(res.parsed, Stage1Result)
+        assert res.parsed.should_advance(cutoff=7.5) is True
+
+        call = sdk.calls[0]
+        assert call["model"] == "openai/gpt-6-luna"
+        assert call["temperature"] == 0.2
+        user_msg = call["messages"][-1]
+        assert user_msg["role"] == "user"
+        assert isinstance(user_msg["content"], str)
+        assert "Body text here." in user_msg["content"]
+
+    def test_openrouter_toc_fallback_sends_png_data_urls(self, tmp_path: Path) -> None:
+        pdf_path = _create_multi_page_pdf(
+            tmp_path / "toc_or.pdf",
+            ["Cover", "Contents Page 1", "Contents Page 2"],
+        )
+        sdk = _RecordingOpenAISDK(
+            [
+                '{"entries": ['
+                '{"section": "Leaders", "toc_label": "Big idea", "printed_start_page": 9, "is_supplement": false}'
+                "]}"
+            ]
+        )
+        client = OpenRouterClient(sdk_client=sdk)
+        cfg = AppConfig()
+
+        doc = pymupdf.open(pdf_path)
+        try:
+            res = extract_toc_with_llm(client, doc, contents_pages=[2, 3], config=cfg)
+        finally:
+            doc.close()
+
+        assert len(res.parsed) == 1
+        call = sdk.calls[0]
+        assert call["model"] == "openai/gpt-6-luna"
+        user_content = call["messages"][-1]["content"]
+        img_blocks = [
+            b
+            for b in user_content
+            if b["type"] == "image_url"
+            and b["image_url"]["url"].startswith("data:image/png;base64,")
+        ]
+        assert len(img_blocks) == 2
+
+    def test_openrouter_stage2_sends_158_dpi_jpeg_images_and_low_reasoning_effort(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = _create_multi_page_pdf(
+            tmp_path / "issue_or.pdf",
+            [
+                "Page 1 Cover",
+                "Page 2 Surveying the surveys part 1",
+                "Page 3 FULL PAGE ADVERTISEMENT",
+                "Page 4 Surveying the surveys part 2",
+            ],
+        )
+        article = _make_sample_article(pdf_pages=[2, 4])
+        sdk = _RecordingOpenAISDK(
+            [
+                '{"confirmed_headline": "Surveying the surveys", '
+                '"confirmed_printed_pages": "71-73", '
+                '"scores": {"info_gain": 3.0, "evidence_argument": 3.0, '
+                '"long_term_value": 2.0, "reading_roi": 1.5}, '
+                '"has_irreplaceable_strength": true, '
+                '"standout_strength": "基于49国469场选举的实证检验，清晰拆分误差来源。", '
+                '"main_weakness": "对发展中国家民调失效机制讨论较简略。", '
+                '"worth_full_read": true, '
+                '"recommendation_reason": "用 49 个国家的 469 场选举检验民调，把三类误差拆开讲清楚。"}'
+            ]
+        )
+        client = OpenRouterClient(sdk_client=sdk)
+        cfg = AppConfig()  # OpenRouter default: stage2=anthropic/claude-sonnet-5.6, dpi=158
+
+        doc = pymupdf.open(pdf_path)
+        try:
+            res = judge_article(
+                client,
+                doc,
+                article,
+                "Extracted text reading aid.",
+                issue_date="2026-11-14",
+                config=cfg,
+                shared_page=True,
+            )
+        finally:
+            doc.close()
+
+        assert isinstance(res.parsed, Stage2Result)
+        assert res.parsed.total_score == 9.5
+        assert res.parsed.is_selected(threshold=9.0) is True
+
+        call = sdk.calls[0]
+        assert call["model"] == "anthropic/claude-sonnet-5.6"
+        assert "temperature" not in call
+        assert call["extra_body"] == {"reasoning": {"effort": "low"}}
+        assert "thinking" not in call["extra_body"]
+
+        user_content = call["messages"][-1]["content"]
+        jpeg_blocks = [
+            b
+            for b in user_content
+            if b["type"] == "image_url"
+            and b["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        ]
+        # Must render pages 2 and 4 only (skipping ad page 3) as 158-DPI JPEG
+        assert len(jpeg_blocks) == 2
+        for block in jpeg_blocks:
+            b64_payload = block["image_url"]["url"].split(",", 1)[1]
+            raw_jpg = base64.b64decode(b64_payload)
+            assert raw_jpg.startswith(b"\xff\xd8\xff")
+            pix = pymupdf.Pixmap(raw_jpg)
+            # 595x842 pt at 158 DPI -> ~1306x1848 px with 158 DPI metadata
+            assert pix.xres == 158
+            assert pix.yres == 158
+            assert abs(pix.width - (595 * 158 / 72)) <= 2.0
+            assert abs(pix.height - (842 * 158 / 72)) <= 2.0
+
+        text_blocks = [b["text"] for b in user_content if b["type"] == "text"]
+        assert len(text_blocks) == 1
+        assert "158-DPI" in text_blocks[0]
+        assert "ONLY the target article" in text_blocks[0]

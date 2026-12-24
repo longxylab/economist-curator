@@ -1,22 +1,22 @@
 # Economist Curator — Technical Specification
 
 > **Status:** Ready for Implementation  
-> **Target Stack:** Python 3.12+, `uv`, `pymupdf`, `google-genai`, `pydantic`, `pytest`  
+> **Target Stack:** Python 3.12+, `uv`, `pymupdf`, `openai` (OpenRouter active, real-time API only), `google-genai` (optional Google provider kept intact), `pydantic`, `pytest`  
 > **Project Root:** `/home/draco/economist-curator`
 
 ---
 
 ## 1. Overview & Goals
 
-**Economist Curator** is a local CLI pipeline that ingests weekly full print-layout PDF issues of *The Economist*, extracts and slices individual editorial articles, evaluates each article with Gemini using a **two-stage hybrid judging funnel**, and builds a browsable reading archive of **must-read articles strictly scoring ≥ 9.0 / 10**.
+**Economist Curator** is a local CLI pipeline that ingests weekly full print-layout PDF issues of *The Economist*, extracts and slices individual editorial articles, evaluates each article via **OpenRouter** (active backend, real-time Chat Completions API only — no Batch API; optional Google Gemini backend kept intact) using a **two-stage hybrid judging funnel**, and builds a browsable reading archive of **must-read articles strictly scoring ≥ 9.0 / 10**.
 
 ### Core Principles
 - **Strict Quality Bar:** Only entire articles that strictly meet **all** 9-point criteria are collected. A weaker issue may yield **0** articles; a strong issue may yield **4+** (no per-issue min/max cap).
-- **Two-Stage Hybrid Funnel:** Both stages are designed with care:
-  - **Stage 1 (High-Recall Screening):** Fast Flash-tier Gemini model over extracted article text to filter out routine coverage without dropping hidden 9+ gems.
-  - **Stage 2 (Strict Multimodal Rubric Judge):** Flagship Pro-tier Gemini model over the **original PDF pages + extracted text** so charts, maps, tables, and *Graphic detail* visuals are evaluated alongside prose.
+- **Two-Stage Hybrid Funnel (OpenRouter Active, Real-Time API Only):** Both stages are designed with care:
+  - **Stage 1 (High-Recall Screening):** Fast real-time screening model (`openai/gpt-6-luna` on OpenRouter; `gemini-2.5-flash` when `provider = "google"`) over extracted article text to filter out routine coverage without dropping hidden 9+ gems.
+  - **Stage 2 (Strict Multimodal Rubric Judge):** Flagship multimodal judge (`anthropic/claude-sonnet-5.6` on OpenRouter with always-on thinking, `reasoning.effort = "low"` when supported, and **158-DPI JPEG** magazine page images + extracted text; `gemini-2.5-pro` with PDF slice + 158-DPI JPEG fallback when `provider = "google"`) so charts, maps, tables, and *Graphic detail* visuals are evaluated alongside prose.
 - **Non-Destructive & Incremental:** Source PDFs in the inbox folder are never modified or moved. Already-processed issues are automatically skipped using lightweight JSON state, and interrupted runs resume at the article level.
-- **Zero-Recompute Rebuilds:** All judged articles (including < 9.0 ones, sub-scores, strengths, and weaknesses) are archived in clean JSON so `index.html` or PDF exports can be regenerated anytime without calling Gemini.
+- **Zero-Recompute Rebuilds:** All judged articles (including < 9.0 ones, sub-scores, strengths, and weaknesses) are archived in clean JSON so `index.html` or PDF exports can be regenerated anytime without calling any LLM API.
 
 ---
 
@@ -103,9 +103,9 @@ flowchart TD
     A["Inbox PDF(s)<br/>(Read-Only)"] --> B["Stage 0: Issue Discovery<br/>& State Check (SHA-256)"]
     B -->|Completed & !force| Z["Skip Issue"]
     B -->|New / Partial / Force| C["Stage 1A: PDF Parsing<br/>& Article Slicing (PyMuPDF)"]
-    C --> D["Stage 1B: High-Recall Screening<br/>(Gemini Flash-tier, Text-Only)"]
+    C --> D["Stage 1B: High-Recall Screening<br/>(OpenRouter openai/gpt-6-luna, Text-Only)"]
     D -->|Below cutoff| F["Save to Issue JSON<br/>(screened_out)"]
-    D -->|Candidate| E["Stage 2: Strict Multimodal Judge<br/>(Gemini Pro-tier, PDF Pages + Text)"]
+    D -->|Candidate| E["Stage 2: Strict Multimodal Judge<br/>(OpenRouter anthropic/claude-sonnet-5.6, 158-DPI JPEG + Text)"]
     E --> G["Deterministic Validation<br/>& Hard-Gate Check"]
     G --> H["Atomic Checkpoint Save<br/>(data/issues/YYYY-MM-DD.json)"]
     H -->|selected == true| I["Export Full-Page Article PDF<br/>(<output_dir>/<Title>.pdf)"]
@@ -119,17 +119,17 @@ flowchart TD
 src/economist_curator/
 ├── __init__.py          # Package metadata & CLI entry point main()
 ├── cli.py               # argparse/click CLI commands: run, rebuild, inspect, status
-├── config.py            # Load config.toml + env vars (GEMINI_API_KEY) + defaults
+├── config.py            # Load config.toml + env vars (OPENROUTER_API_KEY / GEMINI_API_KEY) + defaults
 ├── models.py            # Pydantic schemas for articles, Stage 1/2 outputs, issue state, catalog
 ├── pdf/
 │   ├── discovery.py     # Issue filename/header date parsing, SHA-256 hashing
 │   ├── parser.py        # Contents detection, editorial page classification, article slicing
 │   └── exporter.py      # Full-page PDF extraction, filename sanitization & collision handling
 ├── judging/
-│   ├── client.py        # google-genai wrapper, retries, rate-limit backoff, token accounting
+│   ├── client.py        # OpenRouter (openai SDK, real-time only) + Google (google-genai) clients, retries, schema repair, token accounting
 │   ├── prompts.py       # Load external prompt templates (defaults + user overrides)
-│   ├── stage1.py        # High-recall text screening
-│   └── stage2.py        # Strict multimodal rubric judging (PDF bytes + target disambiguation)
+│   ├── stage1.py        # High-recall text screening & multimodal TOC fallback
+│   └── stage2.py        # Strict multimodal rubric judging (158-DPI JPEG / PDF slice + target disambiguation)
 ├── storage/
 │   ├── store.py         # Atomic JSON persistence, checkpointing, resume logic
 │   └── html_render.py   # Static single-file index.html renderer
@@ -190,9 +190,9 @@ src/economist_curator/
    - When multiple articles share `start_pdf_page`, segment blocks by display-headline anchors (or pass the shared-page text with explicit TOC label hint to Stage 1, which confirms `actual_headline`).
    - Assign a stable deterministic `article_id`: e.g., `{issue_date}_p{printed_start:03d}_{index_on_page:02d}` (e.g., `2026-11-14_p071_01`).
 
-### 5.3 Stage 1B — High-Recall Text Screening (Gemini Flash-tier)
-- **Model:** `config.models.stage1` (configurable official `google-genai` model ID for Flash-tier / Helium-class fast model; e.g., `gemini-2.5-flash` or latest Flash API model ID).
-- **Mode:** Real-time API call with structured JSON output (`response_mime_type="application/json"`, `response_schema=Stage1Result`).
+### 5.3 Stage 1B — High-Recall Text Screening (OpenRouter `openai/gpt-6-luna`)
+- **Active Provider & Model:** `config.models.provider = "openrouter"`, `config.models.stage1 = "openai/gpt-6-luna"` via `https://openrouter.ai/api/v1` (or `gemini-2.5-flash` when `provider = "google"`).
+- **Mode:** Real-time API call only (no Batch API) with strict structured JSON output (`response_format` `json_schema` on OpenRouter, with `json_object` fallback + Pydantic repair; `response_mime_type="application/json"` + `response_schema=Stage1Result` on Google).
 - **Input:**
   - Issue date, section, TOC label, extracted headline/kicker, printed page range, word count, and extracted clean text.
   - Note: If the article starts on a shared page, explicitly instruct Stage 1 to focus only on the article matching `(section, toc_label, headline)`.
@@ -214,12 +214,17 @@ src/economist_curator/
   pass_to_stage2 or (preliminary_score >= config.judging.stage1_cutoff)  # default: 7.5
   ```
 
-### 5.4 Stage 2 — Strict Multimodal Rubric Judge (Gemini Pro-tier)
-- **Model:** `config.models.stage2` (configurable official `google-genai` model ID for Pro-tier / Neon-class flagship model; e.g., `gemini-2.5-pro` or latest Pro API model ID).
-- **Mode:** Real-time API call with structured JSON output (`response_mime_type="application/json"`, `response_schema=Stage2Result`).
+### 5.4 Stage 2 — Strict Multimodal Rubric Judge (OpenRouter `anthropic/claude-sonnet-5.6`)
+- **Active Provider & Model:** `config.models.provider = "openrouter"`, `config.models.stage2 = "anthropic/claude-sonnet-5.6"` via `https://openrouter.ai/api/v1` (or `gemini-2.5-pro` when `provider = "google"`).
+- **Mode:** Real-time API call only (no Batch API) with strict structured JSON output (`Stage2LLMOutput` JSON schema + Pydantic validation & up to 2 schema repair retries).
+- **Thinking / Reasoning Behavior (`anthropic/claude-sonnet-5.6`):**
+  - Thinking is **always-on**: NEVER pass any parameter disabling thinking (`thinking: {"type": "disabled"}`, `reasoning: {"enabled": false}`, `reasoning: {"effort": "none"}`, or `reasoning: {"max_tokens": 0}`).
+  - Pass `extra_body={"reasoning": {"effort": "low"}}` (configurable via `config.models.stage2_reasoning_effort`, default `"low"`) when supported, with single-retry fallback omitting `reasoning` if an upstream route returns HTTP 400 rejecting it.
+  - Omit `temperature` for `anthropic/claude-sonnet-5.6` (deprecated/unsupported under Anthropic 5.x adaptive thinking).
 - **Hybrid Input Payload:**
-  1. **Original Magazine PDF Slice:** In-memory PDF bytes containing `start_pdf_page..end_pdf_page` created via `pymupdf.open()` + `insert_pdf(...)`, attached as `types.Part.from_bytes(data=slice_bytes, mime_type="application/pdf")`.
-     - *Payload guard:* If a Long Read slice exceeds `config.judging.max_pdf_mb` (default `15 MB`), render pages at 150 DPI JPEG/PNG parts instead.
+  1. **Visual Magazine Page Input:**
+     - **OpenRouter (`provider = "openrouter"`, active):** Render every editorial page in `start_pdf_page..end_pdf_page` (excluding skipped ad pages) at **158 DPI JPEG** (`config.judging.stage2_image_dpi = 158`, `jpg_quality = 85`) and attach as OpenAI Chat Completions `image_url` base64 data URLs (`data:image/jpeg;base64,...`).
+     - **Google (`provider = "google"`, kept intact):** In-memory lossless PDF slice attached as `types.Part.from_bytes(data=slice_bytes, mime_type="application/pdf")`; if a Long Read slice exceeds `config.judging.max_pdf_mb` (default `15 MB`), render pages at `stage2_image_dpi` (default `158` DPI) JPEG parts instead.
   2. **Target Disambiguation & Extracted Text:** Clearly identify:
      - `target_section`, `target_headline` (from Stage 1 + PDF), `toc_label`, `printed_pages`
      - Extracted text (as a reading aid alongside the PDF pages)
@@ -303,8 +308,9 @@ src/economist_curator/
   "status": "completed",
   "processed_at": "2026-12-24T16:30:00+08:00",
   "config_snapshot": {
-    "stage1_model": "gemini-2.5-flash",
-    "stage2_model": "gemini-2.5-pro",
+    "provider": "openrouter",
+    "stage1_model": "openai/gpt-6-luna",
+    "stage2_model": "anthropic/claude-sonnet-5.6",
     "stage1_cutoff": 7.5,
     "threshold": 9.0
   },
@@ -385,10 +391,10 @@ inbox_dir = "~/Desktop/Economists_inbox"
 output_dir = "~/Desktop/The-Economist"
 
 [models]
-# Must be valid official google-genai API model IDs.
-# Defaults represent Flash-tier (Stage 1) and Pro-tier (Stage 2).
-stage1 = "gemini-2.5-flash"
-stage2 = "gemini-2.5-pro"
+# Active LLM backend: "openrouter" (real-time API only, no Batch API) or "google".
+provider = "openrouter"
+stage1 = "openai/gpt-6-luna"
+stage2 = "anthropic/claude-sonnet-5.6"
 
 [judging]
 stage1_cutoff = 7.5
@@ -396,6 +402,7 @@ threshold = 9.0
 concurrency = 3
 temperature = 0.2
 max_pdf_mb = 15.0
+stage2_image_dpi = 158
 # Optional custom prompt files (defaults to bundled prompts)
 stage1_prompt_file = ""
 stage2_prompt_file = ""
@@ -409,22 +416,22 @@ exclude = [
 ]
 ```
 
-- **API Key:** Read from `GEMINI_API_KEY` environment variable (optionally loaded from a local `.env` file, which MUST stay in `.gitignore`). Never commit or log API keys.
+- **API Keys:** Read `OPENROUTER_API_KEY` (when `provider = "openrouter"`, active) or `GEMINI_API_KEY` (when `provider = "google"`) from environment variables first, falling back to a local `.env` file (which MUST stay in `.gitignore`). Never store API keys in `config.toml`, commit them, or log them.
 
 ### 7.2 CLI Commands (`economist-curator`)
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
-| `economist-curator run [TARGET]` | Scan `TARGET` (single PDF or inbox folder; defaults to `paths.inbox_dir`), skip completed issues, run Stage 1 → Stage 2 → export PDFs → update JSON & `index.html`. | `--output`, `--config`, `--force`, `--dry-run`, `--stage1-only`, `--concurrency`, `--stage1-model`, `--stage2-model` |
-| `economist-curator rebuild` | Re-evaluate selection from saved JSON (`data/issues/*.json`), re-export PDFs if needed, and regenerate `catalog.json` & `index.html` with **0 Gemini API calls**. | `--output`, `--inbox`, `--threshold`, `--prune-unselected` |
+| `economist-curator run [TARGET]` | Scan `TARGET` (single PDF or inbox folder; defaults to `paths.inbox_dir`), skip completed issues, run Stage 1 → Stage 2 → export PDFs → update JSON & `index.html`. | `--output`, `--config`, `--provider`, `--force`, `--dry-run`, `--stage1-only`, `--concurrency`, `--stage1-model`, `--stage2-model` |
+| `economist-curator rebuild` | Re-evaluate selection from saved JSON (`data/issues/*.json`), re-export PDFs if needed, and regenerate `catalog.json` & `index.html` with **0 LLM API calls**. | `--output`, `--inbox`, `--threshold`, `--prune-unselected` |
 | `economist-curator inspect <TARGET>` | For a PDF: print detected Contents, editorial/ad page map, and sliced articles (no API calls). For an issue date (e.g. `2026-11-14`): print score table including near-misses (`8.0–8.5`) and failures. | `--min-score`, `--all` |
 | `economist-curator status` | Print table of all inbox PDFs vs. state (`completed`, `in_progress`, `unprocessed`), selected counts, and cumulative token usage. | `--inbox`, `--output` |
 
 ### 7.3 Terminal UX During `run`
 - Print clear stage-by-stage progress per issue:
   - `[1/9] 2026-09-05 (84 pp.) → 56 articles extracted`
-  - `Stage 1 (gemini-2.5-flash): 56/56 done → 14 candidates (25%)`
-  - `Stage 2 (gemini-2.5-pro): 14/14 done → 2 selected (≥ 9.0)`
+  - `Stage 1 (openai/gpt-6-luna): 56/56 done → 14 candidates (25%)`
+  - `Stage 2 (anthropic/claude-sonnet-5.6): 14/14 done → 2 selected (≥ 9.0)`
   - `Exported 2 PDFs, updated index.html`
 - At completion, print summary: issues processed/skipped, articles screened/judged/selected, failures (if any), and total input/output tokens per model.
 
@@ -440,7 +447,7 @@ exclude = [
 | **Missing or Non-Standard Contents Page** | Primary heuristic parser checks pages `1..12`. If parsing fails or finds `< 15` entries, automatically fall back to a Stage-1 Flash multimodal TOC extraction on the Contents pages; if still unresolved, log clear diagnostic error and skip issue without crashing the batch. |
 | **Advertorials / Ads Inside Page Gaps** | Page classifier marks pages without `The Economist <Date>` header or containing `SPECIAL ADVERTISEMENT SUPPLEMENT` as non-editorial so article end-pages never absorb ad inserts. |
 | **Shared Pages (Multiple Articles on One Page)** | Export keeps full original magazine page(s). Stage 1 & Stage 2 prompts explicitly specify `(section, toc_label, headline, kicker)` so Gemini judges only the target article. |
-| **Oversized Stage 2 PDF Slice (> 15 MB)** | Automatically fall back to rendering the article's pages at 150 DPI JPEG image parts so the API request stays well within inline payload limits. |
+| **Oversized Stage 2 PDF Slice (> 15 MB, Google provider) / OpenRouter Visual Input** | OpenRouter always renders pages at 158-DPI JPEG (`image_url` data URLs); Google sends lossless PDF slices and automatically falls back to 158-DPI JPEG parts when `> max_pdf_mb`. |
 | **Corrupted / Unreadable PDF** | Catch `pymupdf.FileDataError`, log filename + error, mark issue failed in summary, and continue processing remaining inbox PDFs. |
 | **File System Safety** | Atomic writes (`tmp` + `os.replace`) for all JSON files and `index.html`. Sanitize all exported PDF filenames and disambiguate title collisions deterministically. |
 
@@ -515,5 +522,5 @@ exclude = [
 - [x] **Phase 1 — Foundation: Domain Models, Config & CLI Skeleton:** Implement Pydantic rubric/state models (`0.5`-step validation, deterministic `total_score`, and the 3 hard selection gates), `config.toml` + `.env`/`GEMINI_API_KEY` loading, and the `economist-curator` CLI shell (`run`, `rebuild`, `inspect`, `status`).
 - [x] **Phase 2 — PDF Discovery, Contents Parsing & Article Slicing `[HIGH RISK — Needs Real-Data Verification]`:** Implement read-only inbox discovery, editorial vs. ad/`SPECIAL ADVERTISEMENT SUPPLEMENT` page classification, dynamic printed *Contents* parsing, ad-safe boundary stopping, real headline extraction, and `inspect <pdf>` / `run --dry-run`. **Real-data gate:** Verify `--dry-run` across all real weekly PDFs in `~/Desktop/Economists_inbox/` to confirm zero advertorial leakage, accurate shared-page handling, and exact headlines/page ranges.
 - [x] **Phase 3 — Atomic JSON State, Full-Page PDF Export & Enhanced `index.html`:** Implement atomic per-issue JSON persistence (`data/issues/YYYY-MM-DD.json`), `data/catalog.json`, lossless full-page PDF export with filename sanitization/collision handling, the self-contained static `index.html` catalog, and zero-API `rebuild` / `status` / `inspect <YYYY-MM-DD>`.
-- [x] **Phase 4 — Two-Stage Hybrid Gemini Judging Engine `[HIGH RISK — Needs Real-Data Verification]`:** Implement the `google-genai` client (backoff/jitter, Pydantic schema repair, token accounting), externalizable prompts, TOC LLM fallback, Stage 1 text-only high-recall screening, Stage 2 multimodal PDF+text strict rubric judge (with `> 15 MB` 150-DPI image fallback), and sequential end-to-end `run`. **Real-data gate:** Calibrate live on 1–2 real issues to verify Stage 1 recall, Stage 2 score distribution (no score inflation, strict ≥ 9.0 bar), and shared-page target disambiguation.
+- [x] **Phase 4 — Two-Stage Hybrid Judging Engine `[HIGH RISK — Needs Real-Data Verification]`:** Implement dual-provider real-time judging clients — active **OpenRouter** (`openai` SDK, `https://openrouter.ai/api/v1`, `openai/gpt-6-luna` Stage 1, `anthropic/claude-sonnet-5.6` Stage 2 with always-on thinking + `reasoning.effort="low"` and 158-DPI JPEG visual input, real-time API only) and intact **Google Gemini** (`google-genai`, PDF slice + 158-DPI JPEG fallback) — with 429/5xx exponential backoff/jitter, Pydantic schema repair, token accounting, externalizable prompts, TOC LLM fallback, and sequential end-to-end `run`. **Real-data gate:** Calibrate live on 1–2 real issues to verify Stage 1 recall, Stage 2 score distribution (no score inflation, strict ≥ 9.0 bar), and shared-page target disambiguation.
 - [ ] **Phase 5 — Concurrency, Crash-Resume Hardening & End-to-End Integration:** Add bounded concurrency with thread-safe PyMuPDF extraction and atomic checkpointing, live progress/token reporting, `KeyboardInterrupt` and corrupt-PDF recovery, full mocked E2E integration tests, and final browser (`file://`) verification of `index.html` and exported PDFs.

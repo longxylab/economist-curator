@@ -12,7 +12,12 @@ import sys
 import pymupdf
 
 from economist_curator.config import AppConfig, ConfigError, load_config
-from economist_curator.judging.client import GeminiClient, GeminiClientError
+from economist_curator.judging.client import (
+    GeminiClient,
+    LLMClient,
+    LLMClientError,
+    OpenRouterClient,
+)
 from economist_curator.judging.prompts import (
     PromptError,
     load_stage1_prompt,
@@ -61,7 +66,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="economist-curator",
         description=(
             "Ingest weekly print-layout PDF issues of The Economist, judge articles "
-            "using a two-stage Gemini funnel, and build a must-read archive (>= 9.0/10)."
+            "using a two-stage hybrid funnel (OpenRouter active; Google Gemini optional), "
+            "and build a must-read archive (>= 9.0/10)."
         ),
     )
     parser.add_argument(
@@ -101,6 +107,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to config.toml.",
     )
     run_parser.add_argument(
+        "--provider",
+        choices=("openrouter", "google"),
+        default=None,
+        help="Override LLM provider ('openrouter' active default, or 'google').",
+    )
+    run_parser.add_argument(
         "--force",
         action="store_true",
         help="Reprocess issues even if already completed with matching SHA-256.",
@@ -108,7 +120,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Parse PDFs and slice articles without calling Gemini or writing outputs.",
+        help="Parse PDFs and slice articles without calling any LLM API or writing outputs.",
     )
     run_parser.add_argument(
         "--stage1-only",
@@ -119,19 +131,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--concurrency",
         type=int,
         default=None,
-        help="Maximum concurrent Gemini requests.",
+        help="Maximum concurrent LLM requests.",
     )
     run_parser.add_argument(
         "--stage1-model",
         type=str,
         default=None,
-        help="Override Stage 1 Flash-tier Gemini model ID.",
+        help="Override Stage 1 screening model ID.",
     )
     run_parser.add_argument(
         "--stage2-model",
         type=str,
         default=None,
-        help="Override Stage 2 Pro-tier Gemini model ID.",
+        help="Override Stage 2 multimodal judge model ID.",
     )
 
     # rebuild
@@ -211,6 +223,7 @@ def resolve_runtime_config(args: argparse.Namespace) -> AppConfig:
     return config.with_overrides(
         inbox_dir=getattr(args, "inbox", None),
         output_dir=getattr(args, "output", None),
+        provider=getattr(args, "provider", None),
         stage1_model=getattr(args, "stage1_model", None),
         stage2_model=getattr(args, "stage2_model", None),
         concurrency=getattr(args, "concurrency", None),
@@ -310,8 +323,19 @@ def _print_parsed_issue_inspection(parsed: ParsedIssue, *, show_all: bool = Fals
 
 def create_gemini_client(config: AppConfig) -> GeminiClient:
     """Instantiate a GeminiClient using the configured GEMINI_API_KEY."""
-    api_key = config.require_api_key()
+    api_key = config.require_api_key("google")
     return GeminiClient(api_key=api_key)
+
+
+def create_llm_client(config: AppConfig) -> LLMClient:
+    """Instantiate the active LLM backend client (OpenRouter default, Google intact)."""
+    if config.models.provider == "google":
+        return create_gemini_client(config)
+    api_key = config.require_api_key("openrouter")
+    return OpenRouterClient(
+        api_key=api_key,
+        base_url=config.models.openrouter_base_url,
+    )
 
 
 def _run_dry_run(target: Path, config: AppConfig) -> int:
@@ -416,9 +440,9 @@ def _parse_issue_with_toc_fallback(
     discovered: DiscoveredIssue,
     *,
     config: AppConfig,
-    client: GeminiClient,
+    client: LLMClient,
 ) -> tuple[ParsedIssue, int, int]:
-    """Parse an issue PDF, invoking Stage 1 Flash multimodal TOC fallback if needed."""
+    """Parse an issue PDF, invoking Stage 1 multimodal TOC fallback if needed."""
     parsed = parse_issue(
         discovered.path,
         sections_config=config.sections,
@@ -460,7 +484,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         return _run_dry_run(target, config)
 
     try:
-        client = create_gemini_client(config)
+        client = create_llm_client(config)
         stage1_prompt = load_stage1_prompt(config)
         stage2_prompt = None if args.stage1_only else load_stage2_prompt(config)
     except (ConfigError, PromptError, ValueError) as exc:
@@ -511,7 +535,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                 config=config,
                 client=client,
             )
-        except GeminiClientError as exc:
+        except LLMClientError as exc:
             run_usage.stage1_input_tokens += exc.input_tokens
             run_usage.stage1_output_tokens += exc.output_tokens
             issues_failed += 1
@@ -612,7 +636,7 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                     shared_page=_is_shared_article(article),
                     neighbor_headlines=_neighbor_headlines(article),
                 )
-            except GeminiClientError as exc:
+            except LLMClientError as exc:
                 article.status = ArticleStatus.FAILED
                 article.error = f"Stage 1 failed: {exc}"
                 issue.usage.stage1_input_tokens += exc.input_tokens
@@ -695,10 +719,10 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
                         shared_page=_is_shared_article(article),
                         neighbor_headlines=_neighbor_headlines(article),
                     )
-                except (GeminiClientError, ValueError, pymupdf.FileDataError, RuntimeError) as exc:
+                except (LLMClientError, ValueError, pymupdf.FileDataError, RuntimeError) as exc:
                     article.status = ArticleStatus.FAILED
                     article.error = f"Stage 2 failed: {exc}"
-                    if isinstance(exc, GeminiClientError):
+                    if isinstance(exc, LLMClientError):
                         issue.usage.stage2_input_tokens += exc.input_tokens
                         issue.usage.stage2_output_tokens += exc.output_tokens
                         run_usage.stage2_input_tokens += exc.input_tokens

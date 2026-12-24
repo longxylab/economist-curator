@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field, field_validator
 import pymupdf
 
 from economist_curator.config import AppConfig
-from economist_curator.judging.client import GeminiClient, LLMCallResult
+from economist_curator.judging.client import LLMCallResult, LLMClient
 from economist_curator.judging.prompts import load_stage1_prompt
 from economist_curator.models import ArticleRecord, Stage1Result
 from economist_curator.pdf.parser import ParsedIssue, TocEntry, _is_supplement_section
@@ -97,7 +97,7 @@ def build_stage1_payload(
 
 
 def screen_article(
-    client: GeminiClient,
+    client: LLMClient,
     article: ArticleRecord,
     body_text: str,
     *,
@@ -107,7 +107,7 @@ def screen_article(
     shared_page: bool = False,
     neighbor_headlines: Sequence[str] = (),
 ) -> LLMCallResult[Stage1Result]:
-    """Run Stage 1 text-only high-recall screening with the Flash-tier model."""
+    """Run Stage 1 text-only high-recall screening with the Stage 1 model."""
     prompt = system_prompt if system_prompt is not None else load_stage1_prompt(config)
     payload = build_stage1_payload(
         article,
@@ -173,14 +173,14 @@ def select_toc_fallback_pages(
 
 
 def extract_toc_with_llm(
-    client: GeminiClient,
+    client: LLMClient,
     doc: pymupdf.Document,
     *,
     contents_pages: Sequence[int],
     config: AppConfig,
     dpi: int = 150,
 ) -> LLMCallResult[list[TocEntry]]:
-    """Render Contents pages and extract structured TOC entries using Stage 1 Flash model."""
+    """Render Contents pages and extract structured TOC entries using Stage 1 model."""
     total_pages = len(doc)
     valid_pages = [p for p in contents_pages if 1 <= p <= total_pages]
     if not valid_pages:
