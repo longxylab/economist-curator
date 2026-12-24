@@ -1,0 +1,5 @@
+- Use `uv` for all commands.
+- Follow `@SPEC.md`.
+- Always use Red-Green TDD: write failing tests first, confirm failure with `uv run pytest`, then write minimal code to pass.
+- Mark completed phases `[x]` in `SPEC.md` after all tests pass.
+- Do not run `git commit` unless asked.
