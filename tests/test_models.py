@@ -350,6 +350,50 @@ class TestArticleAndIssueState:
                 pdf_page_end=73,
             )
 
+    def test_article_resolved_pdf_pages_supports_non_contiguous_ad_skip(self) -> None:
+        contiguous = _make_article()
+        assert contiguous.pdf_pages is None
+        assert contiguous.resolved_pdf_pages == [71, 72, 73]
+
+        non_contiguous = ArticleRecord(
+            article_id="2026-11-14_p088_01",
+            section="Finance & economics",
+            toc_label="What next for Trumponomics",
+            headline="What next for Trumponomics",
+            printed_page_start=88,
+            printed_page_end=90,
+            pdf_page_start=88,
+            pdf_page_end=90,
+            pdf_pages=[88, 90],
+        )
+        assert non_contiguous.resolved_pdf_pages == [88, 90]
+
+        # Rejects mismatched start/end or non-increasing pdf_pages
+        with pytest.raises(ValidationError):
+            ArticleRecord(
+                article_id="2026-11-14_p088_01",
+                section="Finance & economics",
+                toc_label="Label",
+                headline="Headline",
+                printed_page_start=88,
+                printed_page_end=90,
+                pdf_page_start=88,
+                pdf_page_end=90,
+                pdf_pages=[88, 89],
+            )
+        with pytest.raises(ValidationError):
+            ArticleRecord(
+                article_id="2026-11-14_p088_01",
+                section="Finance & economics",
+                toc_label="Label",
+                headline="Headline",
+                printed_page_start=88,
+                printed_page_end=90,
+                pdf_page_start=88,
+                pdf_page_end=90,
+                pdf_pages=[90, 88],
+            )
+
     def test_article_selected_requires_stage2_hard_gates(self) -> None:
         with pytest.raises(ValidationError):
             _make_article(selected=True, stage2=None)

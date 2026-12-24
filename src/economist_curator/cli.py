@@ -5,9 +5,14 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from pathlib import Path
+import re
 import sys
 
 from economist_curator.config import AppConfig, ConfigError, load_config
+from economist_curator.pdf.discovery import PdfDiscoveryError, discover_inbox, discover_issue
+from economist_curator.pdf.parser import ParsedIssue, parse_issue
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def _package_version() -> str:
@@ -179,11 +184,155 @@ def resolve_runtime_config(args: argparse.Namespace) -> AppConfig:
     )
 
 
+def _format_page_ranges(pages: Sequence[int]) -> str:
+    """Format sorted 1-based page numbers compactly (e.g. [1,2,3,7,9,10] -> '1-3, 7, 9-10')."""
+    if not pages:
+        return "none"
+    sorted_pages = sorted(set(pages))
+    ranges: list[str] = []
+    start = prev = sorted_pages[0]
+    for pno in sorted_pages[1:]:
+        if pno == prev + 1:
+            prev = pno
+        else:
+            ranges.append(f"{start}-{prev}" if start != prev else str(start))
+            start = prev = pno
+    ranges.append(f"{start}-{prev}" if start != prev else str(start))
+    return ", ".join(ranges)
+
+
+def _format_article_pdf_pages(pdf_pages: Sequence[int]) -> str:
+    if not pdf_pages:
+        return ""
+    if len(pdf_pages) == 1:
+        return str(pdf_pages[0])
+    if list(pdf_pages) == list(range(pdf_pages[0], pdf_pages[-1] + 1)):
+        return f"{pdf_pages[0]}-{pdf_pages[-1]}"
+    return ",".join(str(p) for p in pdf_pages)
+
+
+def _print_parsed_issue_inspection(parsed: ParsedIssue, *, show_all: bool = False) -> None:
+    editorial_pages = [
+        p.pdf_page for p in parsed.pages if p.has_editorial_header and not p.is_ad_or_advertorial
+    ]
+    ad_pages = [
+        p.pdf_page for p in parsed.pages if p.is_ad_or_advertorial or not p.has_editorial_header
+    ]
+    supplement_pages = [p.pdf_page for p in parsed.pages if p.is_supplement]
+
+    print(
+        f"Issue: {parsed.issue_date} | File: {parsed.source_filename} | "
+        f"Pages: {parsed.page_count} | SHA-256: {parsed.source_sha256[:12]}"
+    )
+    print(
+        f"Contents pages: {parsed.contents_pages or 'none'} | "
+        f"Raw TOC: {len(parsed.raw_toc_entries)} | "
+        f"Included: {len(parsed.articles)} | "
+        f"Excluded: {len(parsed.excluded_toc_entries)}"
+    )
+    print(
+        f"Editorial pages: {len(editorial_pages)} | "
+        f"Non-editorial/ad pages ({len(ad_pages)}): {_format_page_ranges(ad_pages)}"
+    )
+    if supplement_pages:
+        print(f"Supplement pages ({len(supplement_pages)}): {_format_page_ranges(supplement_pages)}")
+    if parsed.needs_toc_llm_fallback:
+        print("Warning: Heuristic TOC parsing below threshold; LLM fallback recommended.")
+    for warning in parsed.warnings:
+        print(f"Warning: {warning}")
+
+    print()
+    print(f"{'Article ID':<22} {'Section':<22} {'Print':<8} {'PDF':<9} {'Words':>6}  Headline")
+    print("-" * 100)
+    for item in parsed.articles:
+        rec = item.record
+        pdf_str = _format_article_pdf_pages(rec.resolved_pdf_pages)
+        tags: list[str] = []
+        if item.shared_start_page:
+            tags.append("shared")
+        if rec.is_supplement:
+            tags.append("增刊")
+        if rec.pdf_pages is not None:
+            tags.append("ad-skip")
+        tag_suffix = f" [{' '.join(tags)}]" if tags else ""
+        kicker_prefix = f"[{rec.kicker}] " if rec.kicker else ""
+        toc_note = (
+            f" (TOC: {rec.toc_label})"
+            if rec.toc_label.lower() != rec.headline.lower()
+            else ""
+        )
+        print(
+            f"{rec.article_id:<22} {rec.section[:22]:<22} "
+            f"{rec.printed_pages_display:<8} {pdf_str:<9} {rec.word_count:>6}  "
+            f"{kicker_prefix}{rec.headline}{tag_suffix}{toc_note}"
+        )
+
+    if show_all and parsed.excluded_toc_entries:
+        print()
+        print(f"Excluded TOC entries ({len(parsed.excluded_toc_entries)}):")
+        for entry in parsed.excluded_toc_entries:
+            print(f"  p.{entry.printed_start_page:<3} [{entry.section}] {entry.toc_label}")
+
+
 def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
-    """Handler for `economist-curator run` (implemented in later phases)."""
-    _ = (args, config)
-    print("Command 'run' is not yet implemented.", file=sys.stderr)
-    return 1
+    """Handler for `economist-curator run`."""
+    if not args.dry_run:
+        print("Command 'run' (live judging) is not yet implemented.", file=sys.stderr)
+        return 1
+
+    target = Path(args.target).expanduser() if args.target else config.paths.inbox_dir
+    try:
+        discovery = discover_inbox(target)
+    except PdfDiscoveryError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if not discovery.issues and not discovery.errors:
+        print(f"No PDF files found in {target}.")
+        return 0
+
+    total = len(discovery.issues)
+    total_articles = 0
+    total_warnings = 0
+    parse_errors = 0
+
+    for idx, issue in enumerate(discovery.issues, start=1):
+        try:
+            parsed = parse_issue(
+                issue.path,
+                sections_config=config.sections,
+                discovered=issue,
+            )
+        except Exception as exc:  # pragma: no cover - defensive guard for unexpected PDF faults
+            parse_errors += 1
+            print(f"Error parsing '{issue.filename}': {exc}", file=sys.stderr)
+            continue
+
+        total_articles += len(parsed.articles)
+        total_warnings += len(parsed.warnings)
+        ad_count = sum(
+            1 for p in parsed.pages if p.is_ad_or_advertorial or not p.has_editorial_header
+        )
+        contents_str = _format_page_ranges(parsed.contents_pages)
+        print(
+            f"[{idx}/{total}] {parsed.issue_date} ({parsed.page_count} pp., "
+            f"Contents pp. {contents_str}) -> {len(parsed.articles)} articles extracted "
+            f"({ad_count} non-editorial pages skipped, "
+            f"{len(parsed.excluded_toc_entries)} excluded TOC entries)"
+        )
+        for warning in parsed.warnings:
+            print(f"  Warning: {warning}")
+
+    for failure in discovery.errors:
+        print(f"Error discovering '{failure.path.name}': {failure.error}", file=sys.stderr)
+
+    error_count = len(discovery.errors) + parse_errors
+    print(
+        f"Dry run complete: {total - parse_errors}/{total} issue(s) parsed, "
+        f"{total_articles} article(s) extracted, {total_warnings} warning(s), "
+        f"{error_count} error(s)."
+    )
+    return 0 if error_count == 0 else 1
 
 
 def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
@@ -194,10 +343,26 @@ def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
 
 
 def cmd_inspect(args: argparse.Namespace, config: AppConfig) -> int:
-    """Handler for `economist-curator inspect` (implemented in later phases)."""
-    _ = (args, config)
-    print("Command 'inspect' is not yet implemented.", file=sys.stderr)
-    return 1
+    """Handler for `economist-curator inspect <TARGET>`."""
+    target_str = str(args.target)
+    if _ISO_DATE_RE.match(target_str) and not Path(target_str).expanduser().is_file():
+        print("Command 'inspect' for saved issue dates is not yet implemented.", file=sys.stderr)
+        return 1
+
+    pdf_path = Path(target_str).expanduser()
+    try:
+        discovered = discover_issue(pdf_path)
+        parsed = parse_issue(
+            pdf_path,
+            sections_config=config.sections,
+            discovered=discovered,
+        )
+    except PdfDiscoveryError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    _print_parsed_issue_inspection(parsed, show_all=bool(args.show_all))
+    return 0
 
 
 def cmd_status(args: argparse.Namespace, config: AppConfig) -> int:

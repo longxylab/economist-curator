@@ -234,3 +234,105 @@ class TestCliRuntimeConfigAndDispatch:
 
     def test_package_exposes_main_entrypoint(self) -> None:
         assert economist_curator.main is cli.main
+
+
+class TestPhase2InspectAndDryRunCli:
+    def test_inspect_pdf_prints_contents_page_map_and_articles(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from test_parser import _build_comprehensive_synthetic_issue
+
+        pdf = _build_comprehensive_synthetic_issue(
+            tmp_path / "The_Economist_Asia_Edition_-_14_November_2026.pdf",
+            contents_start=5,
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        code = cli.main(["inspect", str(pdf), "--config", str(cfg_file)])
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "2026-11-14" in out
+        assert "Contents" in out
+        assert "Surveying the surveys" in out
+        assert "Billion-dollar baby" in out
+        assert "Meet the hachikin" in out
+        assert "24,26" in out or "[24, 26]" in out
+
+        # With --all, excluded sections are listed too
+        code_all = cli.main(["inspect", str(pdf), "--all", "--config", str(cfg_file)])
+        assert code_all == 0
+        out_all = capsys.readouterr().out
+        assert "Letters" in out_all
+        assert "Crossword" in out_all
+
+    def test_inspect_corrupt_or_missing_pdf_returns_error(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        corrupt = tmp_path / "corrupt.pdf"
+        corrupt.write_bytes(b"not a pdf")
+        assert cli.main(["inspect", str(corrupt), "--config", str(cfg_file)]) == 1
+        assert "error" in capsys.readouterr().err.lower()
+
+        assert cli.main(["inspect", str(tmp_path / "nope.pdf"), "--config", str(cfg_file)]) == 1
+        assert "not found" in capsys.readouterr().err.lower()
+
+    def test_run_dry_run_on_inbox_directory_is_readonly_and_handles_corrupt_pdf(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from test_parser import _build_comprehensive_synthetic_issue
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output_should_not_be_created"
+        _build_comprehensive_synthetic_issue(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf",
+            contents_start=5,
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        code = cli.main(
+            [
+                "run",
+                str(inbox),
+                "--dry-run",
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        assert not out_dir.exists()
+        out = capsys.readouterr().out
+        assert "2026-11-14" in out
+        assert "articles extracted" in out
+
+        # Add a corrupt PDF: valid issue still processed, error reported cleanly
+        (inbox / "broken.pdf").write_bytes(b"bad pdf data")
+        code_err = cli.main(
+            [
+                "run",
+                str(inbox),
+                "--dry-run",
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code_err == 1
+        captured = capsys.readouterr()
+        assert "2026-11-14" in captured.out
+        assert "broken.pdf" in captured.err
+

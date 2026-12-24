@@ -242,6 +242,7 @@ class ArticleRecord(BaseModel):
     printed_page_end: int = Field(ge=1)
     pdf_page_start: int = Field(ge=1)
     pdf_page_end: int = Field(ge=1)
+    pdf_pages: list[int] | None = None
     word_count: int = Field(default=0, ge=0)
     status: ArticleStatus = ArticleStatus.EXTRACTED
     error: str | None = None
@@ -256,6 +257,17 @@ class ArticleRecord(BaseModel):
             raise ValueError("printed_page_end must be >= printed_page_start")
         if self.pdf_page_end < self.pdf_page_start:
             raise ValueError("pdf_page_end must be >= pdf_page_start")
+        if self.pdf_pages is not None:
+            if not self.pdf_pages:
+                raise ValueError("pdf_pages cannot be empty when specified")
+            if any(p < 1 for p in self.pdf_pages):
+                raise ValueError("pdf_pages entries must be >= 1")
+            if self.pdf_pages != sorted(set(self.pdf_pages)):
+                raise ValueError("pdf_pages must be strictly increasing without duplicates")
+            if self.pdf_pages[0] != self.pdf_page_start or self.pdf_pages[-1] != self.pdf_page_end:
+                raise ValueError(
+                    "pdf_pages must start at pdf_page_start and end at pdf_page_end"
+                )
         if self.selected:
             if self.stage2 is None:
                 raise ValueError("Article cannot be selected without a Stage 2 judgment")
@@ -264,6 +276,13 @@ class ArticleRecord(BaseModel):
                     "Article cannot be selected when hard selection gates are not satisfied"
                 )
         return self
+
+    @property
+    def resolved_pdf_pages(self) -> list[int]:
+        """1-based editorial PDF pages covered by this article (excluding inserted ad pages)."""
+        if self.pdf_pages is not None:
+            return list(self.pdf_pages)
+        return list(range(self.pdf_page_start, self.pdf_page_end + 1))
 
     @property
     def display_headline(self) -> str:
