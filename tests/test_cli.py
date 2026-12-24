@@ -210,24 +210,20 @@ class TestCliRuntimeConfigAndDispatch:
         assert code_thresh == 1
         assert "threshold" in capsys.readouterr().err.lower()
 
-    @pytest.mark.parametrize(
-        "argv",
-        [
-            ["run"],
-        ],
-    )
-    def test_stub_handlers_report_unimplemented_cleanly(
+    def test_run_without_api_key_reports_config_error(
         self,
         tmp_path: Path,
-        argv: list[str],
+        monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+        monkeypatch.chdir(tmp_path)
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
-        code = cli.main([*argv, "--config", str(cfg_file)])
+        code = cli.main(["run", "--config", str(cfg_file)])
         assert code == 1
         err = capsys.readouterr().err
-        assert "not yet implemented" in err.lower()
+        assert "gemini_api_key" in err.lower()
 
     def test_package_exposes_main_entrypoint(self) -> None:
         assert economist_curator.main is cli.main
@@ -816,5 +812,432 @@ class TestPhase3RebuildInspectStatusCli:
         assert "stale(sha)" in out
         assert "(not in inbox)" in out
         assert "corrupt.pdf" in out
+
+
+class TestPhase4SequentialRunCli:
+    def _build_synthetic_inbox_pdf(self, path: Path) -> Path:
+        from test_parser import _build_comprehensive_synthetic_issue
+
+        return _build_comprehensive_synthetic_issue(path, contents_start=5)
+
+    def _make_mock_sdk(self, *, fail_headline: str | None = None, select_none: bool = False):
+        from google.genai import errors as genai_errors
+        from google.genai import types
+
+        class _Usage:
+            def __init__(self, inp: int, outp: int) -> None:
+                self.prompt_token_count = inp
+                self.candidates_token_count = outp
+                self.thoughts_token_count = 0
+
+        class _Resp:
+            def __init__(self, text: str, inp: int, outp: int) -> None:
+                self.text = text
+                self.usage_metadata = _Usage(inp, outp)
+
+        class _MockSDK:
+            def __init__(self) -> None:
+                self.stage1_calls: list[dict[str, object]] = []
+                self.stage2_calls: list[dict[str, object]] = []
+                self.toc_calls: list[dict[str, object]] = []
+                self.failed_once = False
+                self.models = self
+
+            def generate_content(self, *, model: str, contents: object, config: object = None):
+                schema = getattr(config, "response_schema", None)
+                schema_name = getattr(schema, "__name__", "")
+
+                if schema_name == "TocFallbackResult":
+                    self.toc_calls.append({"model": model, "contents": contents})
+                    return _Resp(
+                        '{"entries": ['
+                        '{"section": "Leaders", "toc_label": "Big idea", "printed_start_page": 9, "is_supplement": false}'
+                        "]}",
+                        300,
+                        40,
+                    )
+
+                if schema_name == "Stage1Result":
+                    assert isinstance(contents, str)
+                    self.stage1_calls.append({"model": model, "contents": contents})
+                    if (
+                        fail_headline
+                        and f"Extracted headline: {fail_headline}" in contents
+                        and not self.failed_once
+                    ):
+                        self.failed_once = True
+                        raise genai_errors.APIError(
+                            400,
+                            {"error": {"code": 400, "message": "simulated failure", "status": "INVALID"}},
+                        )
+                    if "Extracted headline: Surveying the surveys" in contents:
+                        return _Resp(
+                            '{"confirmed_headline": "Surveying the surveys", '
+                            '"article_type": "data_analysis", "preliminary_score": 8.5, '
+                            '"pass_to_stage2": true, "signals": ["dataset"], '
+                            '"triage_reason": "跨国选举数据集。"}',
+                            500,
+                            60,
+                        )
+                    if "Extracted headline: Billion-dollar baby" in contents:
+                        return _Resp(
+                            '{"confirmed_headline": "Billion-dollar baby", '
+                            '"article_type": "investigation", "preliminary_score": 8.0, '
+                            '"pass_to_stage2": true, "signals": ["case study"], '
+                            '"triage_reason": "深度商业拆解。"}',
+                            450,
+                            55,
+                        )
+                    return _Resp(
+                        '{"confirmed_headline": "Routine article", '
+                        '"article_type": "news", "preliminary_score": 6.0, '
+                        '"pass_to_stage2": false, "signals": [], '
+                        '"triage_reason": "常规报道。"}',
+                        300,
+                        40,
+                    )
+
+                if schema_name == "Stage2LLMOutput":
+                    assert isinstance(contents, list)
+                    pdf_parts = [
+                        p
+                        for p in contents
+                        if isinstance(p, types.Part)
+                        and p.inline_data is not None
+                        and p.inline_data.mime_type == "application/pdf"
+                    ]
+                    assert len(pdf_parts) == 1
+                    text_body = "\n".join(
+                        p.text for p in contents if isinstance(p, types.Part) and p.text
+                    )
+                    self.stage2_calls.append({"model": model, "contents": contents, "text": text_body})
+                    if select_none:
+                        return _Resp(
+                            '{"confirmed_headline": "Good but not 9+", '
+                            '"scores": {"info_gain": 2.5, "evidence_argument": 2.5, '
+                            '"long_term_value": 1.5, "reading_roi": 1.5}, '
+                            '"has_irreplaceable_strength": false, '
+                            '"standout_strength": "叙事清晰。", '
+                            '"main_weakness": "缺少一手实证数据。", '
+                            '"worth_full_read": true, '
+                            '"recommendation_reason": "背景梳理清楚但不够稀缺。"}',
+                            2000,
+                            180,
+                        )
+                    if "target_headline: Surveying the surveys" in text_body:
+                        return _Resp(
+                            '{"confirmed_headline": "Surveying the surveys", '
+                            '"confirmed_printed_pages": "71-73", '
+                            '"scores": {"info_gain": 3.0, "evidence_argument": 3.0, '
+                            '"long_term_value": 2.0, "reading_roi": 1.5}, '
+                            '"has_irreplaceable_strength": true, '
+                            '"standout_strength": "49国469场选举量化拆解三类民调误差。", '
+                            '"main_weakness": "对发展中国家民调失效机制讨论简略。", '
+                            '"worth_full_read": true, '
+                            '"recommendation_reason": "用49国469场选举拆解民调误差、投票率估计和胜负预测误差。"}',
+                            3200,
+                            220,
+                        )
+                    # Billion-dollar baby scores 8.5 -> near miss, NOT selected
+                    return _Resp(
+                        '{"confirmed_headline": "Billion-dollar baby", '
+                        '"scores": {"info_gain": 2.5, "evidence_argument": 2.5, '
+                        '"long_term_value": 2.0, "reading_roi": 1.5}, '
+                        '"has_irreplaceable_strength": true, '
+                        '"standout_strength": "产业案例细致。", '
+                        '"main_weakness": "跨市场验证不足。", '
+                        '"worth_full_read": true, '
+                        '"recommendation_reason": "梳理单家公司商业扩张路径。"}',
+                        2800,
+                        190,
+                    )
+
+                raise AssertionError(f"Unexpected schema {schema_name}")
+
+        return _MockSDK()
+
+    def test_sequential_run_screens_judges_exports_and_skips_completed(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from economist_curator.judging.client import GeminiClient
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        mock_sdk = self._make_mock_sdk()
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+        )
+
+        # First run: full sequential pipeline
+        code = cli.main(
+            [
+                "run",
+                str(pdf),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "2026-11-14" in out
+        assert "Stage 1" in out
+        assert "Stage 2" in out
+        assert "1 selected" in out
+
+        # Stage 1 called for all included articles; Stage 2 ONLY for the 2 candidates
+        assert len(mock_sdk.stage1_calls) >= 10
+        assert len(mock_sdk.stage2_calls) == 2
+
+        # Selected PDF exported, near-miss NOT exported, index.html + catalog.json created
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+        assert not (out_dir / "Billion-dollar baby.pdf").exists()
+        assert (out_dir / "data" / "catalog.json").is_file()
+        assert (out_dir / "index.html").is_file()
+        html = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert "Surveying the surveys" in html
+        assert "Billion-dollar baby" not in html
+
+        store = IssueStore(out_dir)
+        saved = store.load_issue("2026-11-14")
+        assert saved is not None
+        assert saved.status.value == "completed"
+        assert saved.usage.stage1_input_tokens > 0
+        assert saved.usage.stage2_input_tokens == 6000
+
+        # Second run without --force skips completed issue with 0 API calls
+        s1_before = len(mock_sdk.stage1_calls)
+        s2_before = len(mock_sdk.stage2_calls)
+        code2 = cli.main(
+            [
+                "run",
+                str(pdf),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code2 == 0
+        assert len(mock_sdk.stage1_calls) == s1_before
+        assert len(mock_sdk.stage2_calls) == s2_before
+        assert "skip" in capsys.readouterr().out.lower()
+
+    def test_stage1_only_then_resume_runs_only_stage2(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from economist_curator.judging.client import GeminiClient
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        mock_sdk = self._make_mock_sdk()
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+        )
+
+        # Stage 1 only
+        code1 = cli.main(
+            [
+                "run",
+                str(pdf),
+                "--stage1-only",
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code1 == 0
+        assert len(mock_sdk.stage1_calls) >= 10
+        assert len(mock_sdk.stage2_calls) == 0
+
+        store = IssueStore(out_dir)
+        saved = store.load_issue("2026-11-14")
+        assert saved is not None
+        assert saved.status.value == "in_progress"
+
+        # Resume full run: 0 duplicate Stage 1 calls, 2 Stage 2 calls
+        s1_after_first = len(mock_sdk.stage1_calls)
+        code2 = cli.main(
+            [
+                "run",
+                str(pdf),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code2 == 0
+        assert len(mock_sdk.stage1_calls) == s1_after_first
+        assert len(mock_sdk.stage2_calls) == 2
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+
+    def test_failed_article_checkpoints_and_retries_only_failed_on_resume(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from economist_curator.judging.client import GeminiClient
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        mock_sdk = self._make_mock_sdk(fail_headline="Surveying the surveys")
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+        )
+
+        # First run: Surveying the surveys fails in Stage 1; rest complete & checkpoint
+        code1 = cli.main(
+            ["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code1 == 1  # partial error reported
+        store = IssueStore(out_dir)
+        mid = store.load_issue("2026-11-14")
+        assert mid is not None
+        assert mid.status.value == "partial_error"
+        s1_first = len(mock_sdk.stage1_calls)
+        s2_first = len(mock_sdk.stage2_calls)
+        assert s2_first == 1  # only Billion-dollar baby reached Stage 2
+
+        # Second run: retries ONLY the failed article (1 Stage 1 + 1 Stage 2)
+        code2 = cli.main(
+            ["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code2 == 0
+        assert len(mock_sdk.stage1_calls) == s1_first + 1
+        assert len(mock_sdk.stage2_calls) == s2_first + 1
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+        done = store.load_issue("2026-11-14")
+        assert done is not None
+        assert done.status.value == "completed"
+
+    def test_zero_selected_issue_and_force_reprocess_prunes_stale_export(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from economist_curator.judging.client import GeminiClient
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        # First run selects 1 article
+        sdk_select = self._make_mock_sdk(select_none=False)
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=sdk_select),
+        )
+        assert cli.main(["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]) == 0
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+
+        # Re-run with --force where 0 articles qualify -> completes cleanly & prunes stale PDF
+        sdk_zero = self._make_mock_sdk(select_none=True)
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=sdk_zero),
+        )
+        assert (
+            cli.main(
+                ["run", str(pdf), "--force", "--output", str(out_dir), "--config", str(cfg_file)]
+            )
+            == 0
+        )
+        assert not (out_dir / "Surveying the surveys.pdf").exists()
+
+    def test_toc_llm_fallback_recovers_nonstandard_contents_page(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import pymupdf
+        from economist_curator.judging.client import GeminiClient
+
+        # Build minimal PDF whose Contents page has non-standard layout (<15 heuristic entries)
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf_path = inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        doc = pymupdf.open()
+        # Page 1: cover
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((72, 100), "Cover", fontsize=20)
+        # Page 2: non-standard Contents (no red headings -> heuristic finds 0 entries)
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_text((40, 24), "The Economist November 14th 2026", fontsize=9)
+        p2.insert_text((40, 60), "Contents", fontsize=18)
+        p2.insert_text((40, 120), "Leaders - page 9 - Big idea", fontsize=10)
+        # Page 3: editorial page printed p.9
+        p3 = doc.new_page(width=595, height=842)
+        p3.insert_text((40, 24), "9 Leaders   The Economist November 14th 2026", fontsize=9)
+        p3.insert_text((40, 110), "Big idea headline", fontsize=20)
+        p3.insert_text((40, 150), "Substantive editorial body text.", fontsize=10)
+        doc.save(pdf_path)
+        doc.close()
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        mock_sdk = self._make_mock_sdk(select_none=True)
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+        monkeypatch.setattr(
+            cli,
+            "create_gemini_client",
+            lambda cfg: GeminiClient(sdk_client=mock_sdk),
+        )
+
+        code = cli.main(["run", str(pdf_path), "--output", str(out_dir), "--config", str(cfg_file)])
+        assert code == 0
+        assert len(mock_sdk.toc_calls) == 1
+        assert len(mock_sdk.stage1_calls) == 1
+
 
 
