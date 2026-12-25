@@ -148,7 +148,7 @@ def judge_article(
 ) -> LLMCallResult[Stage2Result]:
     """Run Stage 2 strict multimodal rubric evaluation and compute deterministic total_score."""
     prompt = system_prompt if system_prompt is not None else load_stage2_prompt(config)
-    prefer_images = config.models.provider == "openrouter"
+    prefer_images = config.models.provider != "google"
     image_dpi = config.judging.stage2_image_dpi
     media_parts, media_mode = build_stage2_media_parts(
         src_doc,

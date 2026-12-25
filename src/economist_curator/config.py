@@ -21,18 +21,22 @@ from pydantic import (
 
 from economist_curator.models import ConfigSnapshot
 
-ProviderName = Literal["openrouter", "google"]
+ProviderName = Literal["aihubmix", "openrouter", "google"]
 ReasoningEffort = Literal["low", "medium", "high", "xhigh", "max"]
 
+DEFAULT_AIHUBMIX_BASE_URL = "https://aihubmix.com/v1"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_STAGE1_MODELS: dict[str, str] = {
+    "aihubmix": "gpt-6-luna",
     "openrouter": "openai/gpt-6-luna",
     "google": "gemini-2.5-flash",
 }
 DEFAULT_STAGE2_MODELS: dict[str, str] = {
+    "aihubmix": "claude-sonnet-5-6",
     "openrouter": "anthropic/claude-sonnet-5.6",
     "google": "gemini-2.5-pro",
 }
+_VALID_PROVIDERS = frozenset({"aihubmix", "openrouter", "google"})
 
 DEFAULT_EXCLUDED_SECTIONS: tuple[str, ...] = (
     "The world this week",
@@ -42,7 +46,7 @@ DEFAULT_EXCLUDED_SECTIONS: tuple[str, ...] = (
 )
 
 _FORBIDDEN_TOML_TOP_LEVEL_KEYS = frozenset(
-    {"config_source", "gemini_api_key", "openrouter_api_key"}
+    {"config_source", "gemini_api_key", "openrouter_api_key", "aihubmix_api_key"}
 )
 
 
@@ -58,6 +62,13 @@ def _reject_bool(value: Any) -> Any:
     if isinstance(value, bool):
         raise ValueError("Boolean is not a valid numeric value")
     return value
+
+
+def _validate_http_url(value: str, *, field_name: str) -> str:
+    cleaned = value.strip().rstrip("/")
+    if not cleaned or not (cleaned.startswith("https://") or cleaned.startswith("http://")):
+        raise ValueError(f"{field_name} must be a valid http(s) URL")
+    return cleaned
 
 
 class PathsConfig(BaseModel):
@@ -78,16 +89,14 @@ class PathsConfig(BaseModel):
         return value.expanduser()
 
 
-class ModelsConfig(BaseModel):
-    """Active LLM provider and model IDs for Stage 1 screening and Stage 2 judging."""
+class ProviderModelsConfig(BaseModel):
+    """Per-provider endpoint URL and Stage 1 / Stage 2 model defaults."""
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: ProviderName = "openrouter"
-    stage1: str = DEFAULT_STAGE1_MODELS["openrouter"]
-    stage2: str = DEFAULT_STAGE2_MODELS["openrouter"]
-    openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL
-    stage2_reasoning_effort: ReasoningEffort | None = "low"
+    base_url: str
+    stage1: str
+    stage2: str
 
     @field_validator("stage1", "stage2")
     @classmethod
@@ -97,20 +106,91 @@ class ModelsConfig(BaseModel):
             raise ValueError("Model ID must be a non-empty string")
         return cleaned
 
-    @field_validator("openrouter_base_url")
+    @field_validator("base_url")
     @classmethod
     def _validate_base_url(cls, value: str) -> str:
-        cleaned = value.strip().rstrip("/")
-        if not cleaned or not (cleaned.startswith("https://") or cleaned.startswith("http://")):
-            raise ValueError("openrouter_base_url must be a valid http(s) URL")
+        return _validate_http_url(value, field_name="base_url")
+
+
+class ModelsConfig(BaseModel):
+    """Active LLM provider and model IDs for Stage 1 screening and Stage 2 judging."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: ProviderName = "aihubmix"
+    stage1: str = DEFAULT_STAGE1_MODELS["aihubmix"]
+    stage2: str = DEFAULT_STAGE2_MODELS["aihubmix"]
+    aihubmix_base_url: str = DEFAULT_AIHUBMIX_BASE_URL
+    openrouter_base_url: str = DEFAULT_OPENROUTER_BASE_URL
+    stage2_reasoning_effort: ReasoningEffort | None = "low"
+    aihubmix: ProviderModelsConfig = Field(
+        default_factory=lambda: ProviderModelsConfig(
+            base_url=DEFAULT_AIHUBMIX_BASE_URL,
+            stage1=DEFAULT_STAGE1_MODELS["aihubmix"],
+            stage2=DEFAULT_STAGE2_MODELS["aihubmix"],
+        )
+    )
+    openrouter: ProviderModelsConfig = Field(
+        default_factory=lambda: ProviderModelsConfig(
+            base_url=DEFAULT_OPENROUTER_BASE_URL,
+            stage1=DEFAULT_STAGE1_MODELS["openrouter"],
+            stage2=DEFAULT_STAGE2_MODELS["openrouter"],
+        )
+    )
+
+    @field_validator("stage1", "stage2")
+    @classmethod
+    def _validate_model_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Model ID must be a non-empty string")
         return cleaned
+
+    @field_validator("aihubmix_base_url")
+    @classmethod
+    def _validate_aihubmix_base_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="aihubmix_base_url")
+
+    @field_validator("openrouter_base_url")
+    @classmethod
+    def _validate_openrouter_base_url(cls, value: str) -> str:
+        return _validate_http_url(value, field_name="openrouter_base_url")
+
+    def default_stage1_for(self, provider: str) -> str:
+        """Return the configured default Stage 1 model ID for a provider."""
+        if provider == "aihubmix":
+            return self.aihubmix.stage1
+        if provider == "openrouter":
+            return self.openrouter.stage1
+        return DEFAULT_STAGE1_MODELS[provider]
+
+    def default_stage2_for(self, provider: str) -> str:
+        """Return the configured default Stage 2 model ID for a provider."""
+        if provider == "aihubmix":
+            return self.aihubmix.stage2
+        if provider == "openrouter":
+            return self.openrouter.stage2
+        return DEFAULT_STAGE2_MODELS[provider]
 
     @model_validator(mode="after")
     def _apply_provider_model_defaults(self) -> ModelsConfig:
+        if "aihubmix_base_url" in self.model_fields_set and "aihubmix" not in self.model_fields_set:
+            self.aihubmix.base_url = self.aihubmix_base_url
+        else:
+            self.aihubmix_base_url = self.aihubmix.base_url
+
+        if (
+            "openrouter_base_url" in self.model_fields_set
+            and "openrouter" not in self.model_fields_set
+        ):
+            self.openrouter.base_url = self.openrouter_base_url
+        else:
+            self.openrouter_base_url = self.openrouter.base_url
+
         if "stage1" not in self.model_fields_set:
-            self.stage1 = DEFAULT_STAGE1_MODELS[self.provider]
+            self.stage1 = self.default_stage1_for(self.provider)
         if "stage2" not in self.model_fields_set:
-            self.stage2 = DEFAULT_STAGE2_MODELS[self.provider]
+            self.stage2 = self.default_stage2_for(self.provider)
         return self
 
 
@@ -184,13 +264,17 @@ class AppConfig(BaseModel):
     sections: SectionsConfig = Field(default_factory=SectionsConfig)
 
     config_source: Path | None = Field(default=None, exclude=True)
+    aihubmix_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     openrouter_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
     gemini_api_key: SecretStr | None = Field(default=None, repr=False, exclude=True)
 
     def require_api_key(self, provider: ProviderName | None = None) -> str:
         """Return the configured API key for the active (or specified) provider."""
         target = provider or self.models.provider
-        if target == "openrouter":
+        if target == "aihubmix":
+            secret = self.aihubmix_api_key
+            env_name = "AIHUBMIX_API_KEY"
+        elif target == "openrouter":
             secret = self.openrouter_api_key
             env_name = "OPENROUTER_API_KEY"
         elif target == "google":
@@ -245,12 +329,12 @@ class AppConfig(BaseModel):
             if provider != old_provider:
                 if (
                     stage1_model is None
-                    and self.models.stage1 == DEFAULT_STAGE1_MODELS.get(old_provider)
+                    and self.models.stage1 == self.models.default_stage1_for(old_provider)
                 ):
                     data["models"].pop("stage1", None)
                 if (
                     stage2_model is None
-                    and self.models.stage2 == DEFAULT_STAGE2_MODELS.get(old_provider)
+                    and self.models.stage2 == self.models.default_stage2_for(old_provider)
                 ):
                     data["models"].pop("stage2", None)
         if stage1_model is not None:
@@ -270,6 +354,7 @@ class AppConfig(BaseModel):
             raise ConfigError(f"Invalid configuration override: {exc}") from exc
 
         updated.config_source = self.config_source
+        updated.aihubmix_api_key = self.aihubmix_api_key
         updated.openrouter_api_key = self.openrouter_api_key
         updated.gemini_api_key = self.gemini_api_key
         return updated
@@ -315,18 +400,53 @@ def _resolve_env_key(
     environ: Mapping[str, str] | None = None,
     dotenv_paths: Sequence[Path] | None = None,
 ) -> str | None:
-    """Resolve an API key from environment variables first, then .env files."""
+    """Resolve an environment setting from process env first, then .env files."""
     env = os.environ if environ is None else environ
-    env_key = env.get(env_var, "").strip()
-    if env_key:
-        return env_key
+    env_val = env.get(env_var, "").strip()
+    if env_val:
+        return env_val
 
     for dotenv_file in dotenv_paths or ():
         parsed = parse_dotenv(dotenv_file)
-        file_key = parsed.get(env_var, "").strip()
-        if file_key:
-            return file_key
+        file_val = parsed.get(env_var, "").strip()
+        if file_val:
+            return file_val
     return None
+
+
+def resolve_api_provider(
+    *,
+    environ: Mapping[str, str] | None = None,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
+    """Resolve API_PROVIDER switch from environment variables first, then .env files."""
+    raw = _resolve_env_key(
+        "API_PROVIDER",
+        environ=environ,
+        dotenv_paths=dotenv_paths,
+    )
+    if raw is None:
+        return None
+    normalized = raw.strip().lower()
+    if normalized not in _VALID_PROVIDERS:
+        valid = ", ".join(sorted(_VALID_PROVIDERS))
+        raise ConfigError(
+            f"Invalid API_PROVIDER value {raw!r}. Expected one of: {valid}."
+        )
+    return normalized
+
+
+def resolve_aihubmix_api_key(
+    *,
+    environ: Mapping[str, str] | None = None,
+    dotenv_paths: Sequence[Path] | None = None,
+) -> str | None:
+    """Resolve AIHUBMIX_API_KEY from environment variables first, then .env files."""
+    return _resolve_env_key(
+        "AIHUBMIX_API_KEY",
+        environ=environ,
+        dotenv_paths=dotenv_paths,
+    )
 
 
 def resolve_openrouter_api_key(
@@ -374,6 +494,9 @@ def load_config(
         2. ``./config.toml``
         3. ``~/.config/economist-curator/config.toml``
         4. Built-in defaults
+
+    ``API_PROVIDER`` from process environment or ``.env`` overrides ``models.provider``
+    so AiHubMix and OpenRouter can coexist and be switched cleanly via ``.env``.
     """
     resolved_cwd = (cwd or Path.cwd()).expanduser()
     resolved_user_cfg = (
@@ -410,14 +533,9 @@ def load_config(
             joined = ", ".join(sorted(forbidden))
             raise ConfigError(
                 f"Disallowed top-level key(s) in {selected_source}: {joined}. "
-                "Store OPENROUTER_API_KEY and GEMINI_API_KEY in the environment or .env instead."
+                "Store AIHUBMIX_API_KEY, OPENROUTER_API_KEY, and GEMINI_API_KEY "
+                "in the environment or .env instead."
             )
-
-    try:
-        config = AppConfig.model_validate(raw_data)
-    except ValidationError as exc:
-        source_label = str(selected_source) if selected_source else "default config"
-        raise ConfigError(f"Invalid configuration in {source_label}: {exc}") from exc
 
     dotenv_candidates: list[Path] = []
     if dotenv_path is not None:
@@ -427,11 +545,31 @@ def load_config(
         if selected_source is not None and selected_source.parent != resolved_cwd:
             dotenv_candidates.append(selected_source.parent / ".env")
 
+    env_provider = resolve_api_provider(environ=environ, dotenv_paths=dotenv_candidates)
+    if env_provider is not None:
+        models_raw = dict(raw_data.get("models") or {})
+        old_provider = models_raw.get("provider")
+        models_raw["provider"] = env_provider
+        if isinstance(old_provider, str) and old_provider != env_provider:
+            if models_raw.get("stage1") == DEFAULT_STAGE1_MODELS.get(old_provider):
+                models_raw.pop("stage1", None)
+            if models_raw.get("stage2") == DEFAULT_STAGE2_MODELS.get(old_provider):
+                models_raw.pop("stage2", None)
+        raw_data = {**raw_data, "models": models_raw}
+
+    try:
+        config = AppConfig.model_validate(raw_data)
+    except ValidationError as exc:
+        source_label = str(selected_source) if selected_source else "default config"
+        raise ConfigError(f"Invalid configuration in {source_label}: {exc}") from exc
+
+    aihubmix_key = resolve_aihubmix_api_key(environ=environ, dotenv_paths=dotenv_candidates)
     openrouter_key = resolve_openrouter_api_key(
         environ=environ, dotenv_paths=dotenv_candidates
     )
     gemini_key = resolve_gemini_api_key(environ=environ, dotenv_paths=dotenv_candidates)
     config.config_source = selected_source
+    config.aihubmix_api_key = SecretStr(aihubmix_key) if aihubmix_key else None
     config.openrouter_api_key = SecretStr(openrouter_key) if openrouter_key else None
     config.gemini_api_key = SecretStr(gemini_key) if gemini_key else None
     return config

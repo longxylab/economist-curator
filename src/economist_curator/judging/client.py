@@ -1,4 +1,4 @@
-"""Real-time LLM client wrappers for OpenRouter (openai SDK) and Google Gemini (google-genai)."""
+"""Real-time LLM client wrappers for AiHubMix, OpenRouter (openai SDK), and Google Gemini."""
 
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ _OPENAI_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
 
 T = TypeVar("T", bound=BaseModel)
 
+DEFAULT_AIHUBMIX_BASE_URL = "https://aihubmix.com/v1"
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 _RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 _RETRYABLE_GRPC_STATUSES = frozenset(
@@ -292,7 +293,11 @@ def _to_gemini_contents(
 def _is_always_on_thinking_model(model: str) -> bool:
     """Return True for models whose thinking is always-on and must never be disabled."""
     normalized = model.strip().lower().split(":", 1)[0]
-    return normalized == "anthropic/claude-sonnet-5.6"
+    return normalized in {
+        "anthropic/claude-sonnet-5.6",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5.6",
+    }
 
 
 def _sanitize_reasoning_effort(model: str, reasoning_effort: str | None) -> str | None:
@@ -656,17 +661,17 @@ class GeminiClient(_BackoffMixin):
         )
 
 
-class OpenRouterClient(_BackoffMixin):
-    """Real-time structured-output OpenRouter client via the official ``openai`` SDK.
+class _OpenAICompatibleClient(_BackoffMixin):
+    """Shared real-time OpenAI-compatible Chat Completions structured client."""
 
-    Uses real-time ``chat.completions.create`` calls only (no Batch API).
-    """
+    _provider_label: str = "OpenAI-compatible"
+    _use_top_level_reasoning_effort: bool = False
 
     def __init__(
         self,
         *,
         api_key: str | None = None,
-        base_url: str = DEFAULT_OPENROUTER_BASE_URL,
+        base_url: str,
         sdk_client: Any | None = None,
         max_attempts: int = 5,
         base_backoff: float = 2.0,
@@ -692,20 +697,19 @@ class OpenRouterClient(_BackoffMixin):
             cleaned_key = (api_key or "").strip()
             if not cleaned_key:
                 raise ValueError("api_key is required when sdk_client is not provided")
-            headers = {"X-Title": "Economist Curator"}
+            sdk_kwargs: dict[str, Any] = {
+                "api_key": cleaned_key,
+                "base_url": self._base_url,
+                # Disable SDK internal retries so our 429/5xx backoff & Retry-After loop is authoritative.
+                "max_retries": 0,
+            }
             if default_headers:
-                headers.update(default_headers)
-            # Disable SDK internal retries so our 429/5xx backoff & Retry-After loop is authoritative.
-            self._sdk_client = openai.OpenAI(
-                api_key=cleaned_key,
-                base_url=self._base_url,
-                max_retries=0,
-                default_headers=headers,
-            )
+                sdk_kwargs["default_headers"] = dict(default_headers)
+            self._sdk_client = openai.OpenAI(**sdk_kwargs)
 
     def __repr__(self) -> str:
         return (
-            f"OpenRouterClient(base_url={self._base_url!r}, "
+            f"{type(self).__name__}(base_url={self._base_url!r}, "
             f"max_attempts={self._max_attempts}, "
             f"max_schema_repairs={self._max_schema_repairs})"
         )
@@ -737,19 +741,22 @@ class OpenRouterClient(_BackoffMixin):
 
                 # Graceful parameter fallbacks on HTTP 400 without disabling thinking
                 if code == 400:
+                    has_top_reasoning = "reasoning_effort" in kwargs
                     extra = kwargs.get("extra_body")
+                    has_extra_reasoning = isinstance(extra, dict) and "reasoning" in extra
                     if (
                         not dropped_reasoning
-                        and isinstance(extra, dict)
-                        and "reasoning" in extra
+                        and (has_top_reasoning or has_extra_reasoning)
                         and ("reasoning" in err_lower or "effort" in err_lower)
                     ):
                         dropped_reasoning = True
-                        updated_extra = {k: v for k, v in extra.items() if k != "reasoning"}
-                        if updated_extra:
-                            kwargs["extra_body"] = updated_extra
-                        else:
-                            kwargs.pop("extra_body", None)
+                        kwargs.pop("reasoning_effort", None)
+                        if has_extra_reasoning and isinstance(extra, dict):
+                            updated_extra = {k: v for k, v in extra.items() if k != "reasoning"}
+                            if updated_extra:
+                                kwargs["extra_body"] = updated_extra
+                            else:
+                                kwargs.pop("extra_body", None)
                         continue
 
                     rf = kwargs.get("response_format")
@@ -771,7 +778,7 @@ class OpenRouterClient(_BackoffMixin):
                 retry_attempt += 1
                 if not retryable or retry_attempt >= self._max_attempts:
                     raise LLMAPIError(
-                        f"OpenRouter API error (HTTP {code}): {exc}",
+                        f"{self._provider_label} API error (HTTP {code}): {exc}",
                         status_code=code if isinstance(code, int) else None,
                         retryable=retryable,
                         input_tokens=spent_input_tokens,
@@ -784,7 +791,7 @@ class OpenRouterClient(_BackoffMixin):
                 retry_attempt += 1
                 if retry_attempt >= self._max_attempts:
                     raise LLMAPIError(
-                        f"Transient OpenRouter network/timeout error after "
+                        f"Transient {self._provider_label} network/timeout error after "
                         f"{retry_attempt} attempt(s): {exc}",
                         status_code=None,
                         retryable=True,
@@ -804,7 +811,7 @@ class OpenRouterClient(_BackoffMixin):
         temperature: float | None = None,
         reasoning_effort: str | None = None,
     ) -> LLMCallResult[T]:
-        """Execute a real-time structured JSON OpenRouter call with retries and schema repair."""
+        """Execute a real-time structured JSON call with retries and schema repair."""
         response_format = _build_openai_response_format(response_schema)
         always_on_thinking = _is_always_on_thinking_model(model)
         safe_effort = _sanitize_reasoning_effort(model, reasoning_effort)
@@ -817,7 +824,10 @@ class OpenRouterClient(_BackoffMixin):
         if temperature is not None and not always_on_thinking:
             base_kwargs["temperature"] = temperature
         if safe_effort is not None:
-            base_kwargs["extra_body"] = {"reasoning": {"effort": safe_effort}}
+            if self._use_top_level_reasoning_effort:
+                base_kwargs["reasoning_effort"] = safe_effort
+            else:
+                base_kwargs["extra_body"] = {"reasoning": {"effort": safe_effort}}
 
         total_input_tokens = 0
         total_output_tokens = 0
@@ -877,9 +887,93 @@ class OpenRouterClient(_BackoffMixin):
         )
 
 
+class OpenRouterClient(_OpenAICompatibleClient):
+    """Real-time structured-output OpenRouter client via the official ``openai`` SDK.
+
+    Uses real-time ``chat.completions.create`` calls only (no Batch API).
+    """
+
+    _provider_label = "OpenRouter"
+    _use_top_level_reasoning_effort = False
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str = DEFAULT_OPENROUTER_BASE_URL,
+        sdk_client: Any | None = None,
+        max_attempts: int = 5,
+        base_backoff: float = 2.0,
+        max_backoff: float = 60.0,
+        max_schema_repairs: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        headers = {"X-Title": "Economist Curator"}
+        if default_headers:
+            headers.update(default_headers)
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url,
+            sdk_client=sdk_client,
+            max_attempts=max_attempts,
+            base_backoff=base_backoff,
+            max_backoff=max_backoff,
+            max_schema_repairs=max_schema_repairs,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+            default_headers=headers,
+        )
+
+
+class AiHubMixClient(_OpenAICompatibleClient):
+    """Real-time structured-output AiHubMix client via the official ``openai`` SDK.
+
+    Uses ``https://aihubmix.com/v1``, unprefixed model IDs (e.g. ``gpt-6-luna``,
+    ``claude-sonnet-5-6``), and top-level ``reasoning_effort`` for Claude Sonnet 5.6.
+    """
+
+    _provider_label = "AiHubMix"
+    _use_top_level_reasoning_effort = True
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str = DEFAULT_AIHUBMIX_BASE_URL,
+        sdk_client: Any | None = None,
+        max_attempts: int = 5,
+        base_backoff: float = 2.0,
+        max_backoff: float = 60.0,
+        max_schema_repairs: int = 2,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        jitter_fn: Callable[[float, float], float] = random.uniform,
+        default_headers: Mapping[str, str] | None = None,
+    ) -> None:
+        super().__init__(
+            api_key=api_key,
+            base_url=base_url,
+            sdk_client=sdk_client,
+            max_attempts=max_attempts,
+            base_backoff=base_backoff,
+            max_backoff=max_backoff,
+            max_schema_repairs=max_schema_repairs,
+            sleep_fn=sleep_fn,
+            jitter_fn=jitter_fn,
+            default_headers=default_headers,
+        )
+
+
 def create_llm_client(config: AppConfig) -> LLMClient:
-    """Instantiate the configured LLM backend client (OpenRouter active, Google intact)."""
+    """Instantiate the configured LLM backend client (AiHubMix, OpenRouter, or Google)."""
     provider = config.models.provider
+    if provider == "aihubmix":
+        api_key = config.require_api_key("aihubmix")
+        return AiHubMixClient(
+            api_key=api_key,
+            base_url=config.models.aihubmix_base_url,
+        )
     if provider == "openrouter":
         api_key = config.require_api_key("openrouter")
         return OpenRouterClient(

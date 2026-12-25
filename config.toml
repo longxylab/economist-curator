@@ -3,8 +3,18 @@ inbox_dir = "~/Desktop/Economists_inbox"
 output_dir = "~/Desktop/The-Economist"
 
 [models]
-# Active LLM backend: "openrouter" (real-time API only, no Batch API) or "google".
-provider = "openrouter"
+# Default provider when API_PROVIDER is not set in env / .env:
+# "aihubmix" (default), "openrouter", or "google" (real-time API only, no Batch API).
+provider = "aihubmix"
+stage2_reasoning_effort = "low"
+
+[models.aihubmix]
+base_url = "https://aihubmix.com/v1"
+stage1 = "gpt-6-luna"
+stage2 = "claude-sonnet-5-6"
+
+[models.openrouter]
+base_url = "https://openrouter.ai/api/v1"
 stage1 = "openai/gpt-6-luna"
 stage2 = "anthropic/claude-sonnet-5.6"
 

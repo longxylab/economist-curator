@@ -12,7 +12,7 @@ import pymupdf
 import pytest
 
 from economist_curator.config import AppConfig, JudgingConfig, ModelsConfig
-from economist_curator.judging.client import GeminiClient, OpenRouterClient
+from economist_curator.judging.client import AiHubMixClient, GeminiClient, OpenRouterClient
 from economist_curator.judging.stage1 import (
     build_stage1_payload,
     extract_toc_with_llm,
@@ -448,7 +448,7 @@ class TestOpenRouterStage1AndStage2:
             ]
         )
         client = OpenRouterClient(sdk_client=sdk)
-        cfg = AppConfig()
+        cfg = AppConfig(models=ModelsConfig(provider="openrouter"))
 
         res = screen_article(
             client,
@@ -481,7 +481,7 @@ class TestOpenRouterStage1AndStage2:
             ]
         )
         client = OpenRouterClient(sdk_client=sdk)
-        cfg = AppConfig()
+        cfg = AppConfig(models=ModelsConfig(provider="openrouter"))
 
         doc = pymupdf.open(pdf_path)
         try:
@@ -528,7 +528,7 @@ class TestOpenRouterStage1AndStage2:
             ]
         )
         client = OpenRouterClient(sdk_client=sdk)
-        cfg = AppConfig()  # OpenRouter default: stage2=anthropic/claude-sonnet-5.6, dpi=158
+        cfg = AppConfig(models=ModelsConfig(provider="openrouter"))  # OpenRouter: anthropic/claude-sonnet-5.6, dpi=158
 
         doc = pymupdf.open(pdf_path)
         try:
@@ -578,3 +578,105 @@ class TestOpenRouterStage1AndStage2:
         assert len(text_blocks) == 1
         assert "158-DPI" in text_blocks[0]
         assert "ONLY the target article" in text_blocks[0]
+
+
+class TestAiHubMixStage1AndStage2:
+    def test_aihubmix_stage1_sends_text_only_with_unprefixed_gpt6_luna(self) -> None:
+        article = _make_sample_article()
+        sdk = _RecordingOpenAISDK(
+            [
+                '{"confirmed_headline": "Surveying the surveys", '
+                '"article_type": "data_analysis", '
+                '"preliminary_score": 8.5, '
+                '"pass_to_stage2": true, '
+                '"signals": ["49-country dataset"], '
+                '"triage_reason": "跨国选举数据集分析。"}'
+            ]
+        )
+        client = AiHubMixClient(sdk_client=sdk)
+        cfg = AppConfig()  # default provider is aihubmix
+
+        res = screen_article(
+            client,
+            article,
+            "Body text here.",
+            issue_date="2026-11-14",
+            config=cfg,
+        )
+        assert isinstance(res.parsed, Stage1Result)
+        assert res.parsed.should_advance(cutoff=7.5) is True
+
+        call = sdk.calls[0]
+        assert call["model"] == "gpt-6-luna"
+        assert call["temperature"] == 0.2
+        assert isinstance(call["messages"][-1]["content"], str)
+
+    def test_aihubmix_stage2_sends_158_dpi_jpeg_and_top_level_reasoning_effort_low(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = _create_multi_page_pdf(
+            tmp_path / "issue_ahm.pdf",
+            [
+                "Page 1 Cover",
+                "Page 2 Surveying the surveys part 1",
+                "Page 3 FULL PAGE ADVERTISEMENT",
+                "Page 4 Surveying the surveys part 2",
+            ],
+        )
+        article = _make_sample_article(pdf_pages=[2, 4])
+        sdk = _RecordingOpenAISDK(
+            [
+                '{"confirmed_headline": "Surveying the surveys", '
+                '"confirmed_printed_pages": "71-73", '
+                '"scores": {"info_gain": 3.0, "evidence_argument": 3.0, '
+                '"long_term_value": 2.0, "reading_roi": 1.5}, '
+                '"has_irreplaceable_strength": true, '
+                '"standout_strength": "基于49国469场选举的实证检验，清晰拆分误差来源。", '
+                '"main_weakness": "对发展中国家民调失效机制讨论较简略。", '
+                '"worth_full_read": true, '
+                '"recommendation_reason": "用 49 个国家的 469 场选举检验民调，把三类误差拆开讲清楚。"}'
+            ]
+        )
+        client = AiHubMixClient(sdk_client=sdk)
+        cfg = AppConfig()  # default: aihubmix, stage2=claude-sonnet-5-6, dpi=158
+
+        doc = pymupdf.open(pdf_path)
+        try:
+            res = judge_article(
+                client,
+                doc,
+                article,
+                "Extracted text reading aid.",
+                issue_date="2026-11-14",
+                config=cfg,
+                shared_page=True,
+            )
+        finally:
+            doc.close()
+
+        assert isinstance(res.parsed, Stage2Result)
+        assert res.parsed.total_score == 9.5
+        assert res.parsed.is_selected(threshold=9.0) is True
+
+        call = sdk.calls[0]
+        assert call["model"] == "claude-sonnet-5-6"
+        assert call["reasoning_effort"] == "low"
+        assert "extra_body" not in call
+        assert "temperature" not in call
+        assert "max_tokens" not in call or call["max_tokens"] >= 1024
+
+        user_content = call["messages"][-1]["content"]
+        jpeg_blocks = [
+            b
+            for b in user_content
+            if b["type"] == "image_url"
+            and b["image_url"]["url"].startswith("data:image/jpeg;base64,")
+        ]
+        assert len(jpeg_blocks) == 2
+        for block in jpeg_blocks:
+            b64_payload = block["image_url"]["url"].split(",", 1)[1]
+            raw_jpg = base64.b64decode(b64_payload)
+            assert raw_jpg.startswith(b"\xff\xd8\xff")
+            pix = pymupdf.Pixmap(raw_jpg)
+            assert pix.xres == 158
+            assert pix.yres == 158

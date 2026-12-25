@@ -17,6 +17,7 @@ import pytest
 
 from economist_curator.config import AppConfig, ModelsConfig
 from economist_curator.judging.client import (
+    AiHubMixClient,
     GeminiAPIError,
     GeminiClient,
     LLMAPIError,
@@ -683,17 +684,200 @@ class TestOpenRouterClientStructuredCalls:
         assert exc_info.value.input_tokens == 350
         assert exc_info.value.output_tokens == 22
 
-    def test_create_llm_client_factory_dispatches_openrouter_and_google(
+    def test_create_llm_client_factory_dispatches_aihubmix_openrouter_and_google(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from pydantic import SecretStr
+
+        captured_openai_kwargs: list[dict[str, Any]] = []
+
+        class _StubOpenAI:
+            def __init__(self, **kwargs: Any) -> None:
+                captured_openai_kwargs.append(kwargs)
+
+        monkeypatch.setattr(openai, "OpenAI", _StubOpenAI)
+
+        ahm_cfg = AppConfig(models=ModelsConfig(provider="aihubmix"))
+        ahm_cfg.aihubmix_api_key = SecretStr("sk-ahm-test-key")
+        ahm_client = create_llm_client(ahm_cfg)
+        assert isinstance(ahm_client, AiHubMixClient)
+        assert captured_openai_kwargs[0]["base_url"] == "https://aihubmix.com/v1"
+        assert captured_openai_kwargs[0]["api_key"] == "sk-ahm-test-key"
+        assert captured_openai_kwargs[0].get("default_headers") is None
 
         or_cfg = AppConfig(models=ModelsConfig(provider="openrouter"))
         or_cfg.openrouter_api_key = SecretStr("sk-or-test-key")
         or_client = create_llm_client(or_cfg)
         assert isinstance(or_client, OpenRouterClient)
+        assert captured_openai_kwargs[1]["base_url"] == "https://openrouter.ai/api/v1"
+        assert captured_openai_kwargs[1]["api_key"] == "sk-or-test-key"
+        assert captured_openai_kwargs[1]["default_headers"] == {"X-Title": "Economist Curator"}
 
         google_cfg = AppConfig(models=ModelsConfig(provider="google"))
         google_cfg.gemini_api_key = SecretStr("gem-test-key")
         google_client = create_llm_client(google_cfg)
         assert isinstance(google_client, GeminiClient)
+
+
+class TestAiHubMixClientStructuredCalls:
+    def test_requires_api_key_and_repr_never_leaks_secret(self) -> None:
+        with pytest.raises(ValueError, match="api_key"):
+            AiHubMixClient(api_key="")
+
+        sdk = _FakeOpenAISDKClient([])
+        client = AiHubMixClient(api_key="sk-ahm-super-secret-888", sdk_client=sdk)
+        assert "sk-ahm-super-secret-888" not in repr(client)
+        assert "sk-ahm-super-secret-888" not in str(client)
+        assert "https://aihubmix.com/v1" in repr(client)
+
+    def test_stage1_gpt6_luna_unprefixed_model_and_no_max_tokens_under_1024(self) -> None:
+        valid_json = (
+            '{"confirmed_headline": "Surveying the surveys", '
+            '"article_type": "data_analysis", '
+            '"preliminary_score": 8.5, '
+            '"pass_to_stage2": true, '
+            '"signals": ["49-country dataset"], '
+            '"triage_reason": "跨国选举民调误差拆解。"}'
+        )
+        sdk = _FakeOpenAISDKClient(
+            [_FakeOpenAIResponse(valid_json, prompt_tokens=420, completion_tokens=75)]
+        )
+        client = AiHubMixClient(sdk_client=sdk)
+
+        res = client.generate_structured(
+            model="gpt-6-luna",
+            contents="Article body text",
+            response_schema=Stage1Result,
+            system_instruction="You are a screener.",
+            temperature=0.2,
+        )
+
+        assert res.parsed.confirmed_headline == "Surveying the surveys"
+        assert res.input_tokens == 420
+        assert res.output_tokens == 75
+
+        call = sdk.completions.calls[0]
+        assert call["model"] == "gpt-6-luna"
+        assert call["temperature"] == 0.2
+        assert "reasoning_effort" not in call
+        assert "extra_body" not in call
+        assert "max_tokens" not in call or call["max_tokens"] >= 1024
+
+    def test_claude_sonnet_56_unprefixed_passes_top_level_reasoning_effort_low_and_never_disables_thinking(
+        self,
+    ) -> None:
+        valid_stage2 = (
+            '{"confirmed_headline": "Surveying the surveys", '
+            '"confirmed_printed_pages": "71-73", '
+            '"scores": {"info_gain": 3.0, "evidence_argument": 3.0, '
+            '"long_term_value": 2.0, "reading_roi": 1.5}, '
+            '"has_irreplaceable_strength": true, '
+            '"standout_strength": "49国469场选举量化拆解三类民调误差。", '
+            '"main_weakness": "对发展中国家民调失效机制讨论简略。", '
+            '"worth_full_read": true, '
+            '"recommendation_reason": "拆解选举民调的三类误差来源。"}'
+        )
+        fake_jpeg = b"\xff\xd8\xff\xe0FAKEJPEGDATA"
+        sdk = _FakeOpenAISDKClient(
+            [_FakeOpenAIResponse(valid_stage2, prompt_tokens=3000, completion_tokens=210)]
+        )
+        client = AiHubMixClient(sdk_client=sdk)
+
+        res = client.generate_structured(
+            model="claude-sonnet-5-6",
+            contents=[
+                types.Part.from_bytes(data=fake_jpeg, mime_type="image/jpeg"),
+                types.Part.from_text(text="Evaluate ONLY Surveying the surveys."),
+            ],
+            response_schema=Stage2LLMOutput,
+            system_instruction="Strict rubric judge.",
+            temperature=0.2,
+            reasoning_effort="low",
+        )
+
+        assert isinstance(res.parsed, Stage2LLMOutput)
+        call = sdk.completions.calls[0]
+        assert call["model"] == "claude-sonnet-5-6"
+        assert call["reasoning_effort"] == "low"
+        assert "extra_body" not in call
+        assert "temperature" not in call
+        assert "max_tokens" not in call or call["max_tokens"] >= 1024
+
+        # JPEG data URL sent properly
+        user_msg = call["messages"][-1]
+        assert user_msg["content"][0]["type"] == "image_url"
+        expected_b64 = base64.b64encode(fake_jpeg).decode("ascii")
+        assert (
+            user_msg["content"][0]["image_url"]["url"]
+            == f"data:image/jpeg;base64,{expected_b64}"
+        )
+
+    def test_claude_sonnet_56_ignores_disabling_effort_and_falls_back_on_http_400(self) -> None:
+        valid_json = (
+            '{"confirmed_headline": "Test", "article_type": "news", '
+            '"preliminary_score": 6.0, "pass_to_stage2": false, '
+            '"signals": [], "triage_reason": "常规报道。"}'
+        )
+        # Disabling effort ("none") is ignored
+        sdk_none = _FakeOpenAISDKClient([_FakeOpenAIResponse(valid_json)])
+        AiHubMixClient(sdk_client=sdk_none).generate_structured(
+            model="claude-sonnet-5-6",
+            contents="hello",
+            response_schema=Stage1Result,
+            reasoning_effort="none",
+        )
+        assert "reasoning_effort" not in sdk_none.completions.calls[0]
+        assert "extra_body" not in sdk_none.completions.calls[0]
+
+        # HTTP 400 rejecting reasoning_effort retries once cleanly without it
+        sleeps: list[float] = []
+        sdk_fallback = _FakeOpenAISDKClient(
+            [
+                _make_openai_status_error(
+                    400, "Unsupported parameter: reasoning_effort"
+                ),
+                _FakeOpenAIResponse(valid_json),
+            ]
+        )
+        res = AiHubMixClient(sdk_client=sdk_fallback, sleep_fn=sleeps.append).generate_structured(
+            model="claude-sonnet-5-6",
+            contents="hello",
+            response_schema=Stage1Result,
+            reasoning_effort="low",
+        )
+        assert res.parsed.confirmed_headline == "Test"
+        assert sdk_fallback.completions.calls[0]["reasoning_effort"] == "low"
+        assert "reasoning_effort" not in sdk_fallback.completions.calls[1]
+        assert sleeps == []
+
+    def test_retries_429_and_5xx_with_backoff_and_retry_after(self) -> None:
+        sleeps: list[float] = []
+        valid_json = (
+            '{"confirmed_headline": "Test", "article_type": "news", '
+            '"preliminary_score": 6.0, "pass_to_stage2": false, '
+            '"signals": [], "triage_reason": "常规报道。"}'
+        )
+        sdk = _FakeOpenAISDKClient(
+            [
+                _make_openai_status_error(429, "Rate limited", headers={"Retry-After": "5"}),
+                _make_openai_status_error(502, "Bad gateway"),
+                _FakeOpenAIResponse(valid_json, prompt_tokens=100, completion_tokens=20),
+            ]
+        )
+        client = AiHubMixClient(
+            sdk_client=sdk,
+            max_attempts=5,
+            base_backoff=2.0,
+            sleep_fn=sleeps.append,
+            jitter_fn=lambda lo, hi: hi,
+        )
+        res = client.generate_structured(
+            model="gpt-6-luna",
+            contents="hello",
+            response_schema=Stage1Result,
+        )
+        assert res.parsed.confirmed_headline == "Test"
+        assert res.attempts == 3
+        assert len(sleeps) == 2
+        assert sleeps[0] >= 5.0
+        assert sleeps[1] >= 4.0

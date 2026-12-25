@@ -25,10 +25,17 @@ class TestConfigSearchOrderAndDefaults:
         assert cfg.config_source is None
         assert cfg.paths.inbox_dir == Path("~/Desktop/Economists_inbox").expanduser()
         assert cfg.paths.output_dir == Path("~/Desktop/The-Economist").expanduser()
-        assert cfg.models.provider == "openrouter"
-        assert cfg.models.stage1 == "openai/gpt-6-luna"
-        assert cfg.models.stage2 == "anthropic/claude-sonnet-5.6"
+        assert cfg.models.provider == "aihubmix"
+        assert cfg.models.stage1 == "gpt-6-luna"
+        assert cfg.models.stage2 == "claude-sonnet-5-6"
+        assert cfg.models.aihubmix_base_url == "https://aihubmix.com/v1"
         assert cfg.models.openrouter_base_url == "https://openrouter.ai/api/v1"
+        assert cfg.models.aihubmix.base_url == "https://aihubmix.com/v1"
+        assert cfg.models.aihubmix.stage1 == "gpt-6-luna"
+        assert cfg.models.aihubmix.stage2 == "claude-sonnet-5-6"
+        assert cfg.models.openrouter.base_url == "https://openrouter.ai/api/v1"
+        assert cfg.models.openrouter.stage1 == "openai/gpt-6-luna"
+        assert cfg.models.openrouter.stage2 == "anthropic/claude-sonnet-5.6"
         assert cfg.models.stage2_reasoning_effort == "low"
         assert cfg.judging.stage1_cutoff == 7.5
         assert cfg.judging.threshold == 9.0
@@ -44,19 +51,85 @@ class TestConfigSearchOrderAndDefaults:
             "Economic & financial indicators",
             "Crossword",
         ]
+        assert cfg.aihubmix_api_key is None
         assert cfg.openrouter_api_key is None
         assert cfg.gemini_api_key is None
 
-    def test_repo_root_config_toml_configures_openrouter(self) -> None:
+    def test_repo_root_config_toml_supports_both_aihubmix_and_openrouter(
+        self, tmp_path: Path
+    ) -> None:
         repo_cfg = Path(__file__).resolve().parent.parent / "config.toml"
         assert repo_cfg.is_file()
-        cfg = load_config(config_path=repo_cfg, environ={})
-        assert cfg.models.provider == "openrouter"
-        assert cfg.models.stage1 == "openai/gpt-6-luna"
-        assert cfg.models.stage2 == "anthropic/claude-sonnet-5.6"
-        assert cfg.models.openrouter_base_url == "https://openrouter.ai/api/v1"
-        assert cfg.models.stage2_reasoning_effort == "low"
-        assert cfg.judging.stage2_image_dpi == 158
+
+        # Default (API_PROVIDER unset or aihubmix): uses AiHubMix unprefixed models
+        cfg_default = load_config(
+            config_path=repo_cfg,
+            cwd=tmp_path,
+            dotenv_path=tmp_path / ".env",
+            environ={},
+        )
+        assert cfg_default.models.provider == "aihubmix"
+        assert cfg_default.models.stage1 == "gpt-6-luna"
+        assert cfg_default.models.stage2 == "claude-sonnet-5-6"
+        assert cfg_default.models.aihubmix_base_url == "https://aihubmix.com/v1"
+        assert cfg_default.models.openrouter_base_url == "https://openrouter.ai/api/v1"
+        assert cfg_default.models.stage2_reasoning_effort == "low"
+        assert cfg_default.judging.stage2_image_dpi == 158
+
+        # Switching API_PROVIDER=openrouter keeps existing OpenRouter URL & prefixed models
+        cfg_or = load_config(
+            config_path=repo_cfg,
+            cwd=tmp_path,
+            dotenv_path=tmp_path / ".env",
+            environ={"API_PROVIDER": "openrouter"},
+        )
+        assert cfg_or.models.provider == "openrouter"
+        assert cfg_or.models.stage1 == "openai/gpt-6-luna"
+        assert cfg_or.models.stage2 == "anthropic/claude-sonnet-5.6"
+        assert cfg_or.models.openrouter_base_url == "https://openrouter.ai/api/v1"
+
+    def test_api_provider_switch_in_dotenv_and_env_precedence(self, tmp_path: Path) -> None:
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text(
+            '[models]\nprovider = "openrouter"\n'
+            'stage1 = "openai/gpt-6-luna"\n'
+            'stage2 = "anthropic/claude-sonnet-5.6"\n',
+            encoding="utf-8",
+        )
+        env_file = tmp_path / ".env"
+        env_file.write_text(
+            "API_PROVIDER=aihubmix\n"
+            "AIHUBMIX_API_KEY=ahm-dotenv-key\n"
+            "OPENROUTER_API_KEY=or-dotenv-key\n",
+            encoding="utf-8",
+        )
+
+        # .env API_PROVIDER=aihubmix switches provider AND replaces OpenRouter default models
+        cfg_ahm = load_config(config_path=cfg_file, cwd=tmp_path, environ={})
+        assert cfg_ahm.models.provider == "aihubmix"
+        assert cfg_ahm.models.stage1 == "gpt-6-luna"
+        assert cfg_ahm.models.stage2 == "claude-sonnet-5-6"
+        assert cfg_ahm.require_api_key() == "ahm-dotenv-key"
+        assert cfg_ahm.require_api_key("openrouter") == "or-dotenv-key"
+
+        # Process env API_PROVIDER=openrouter overrides .env API_PROVIDER=aihubmix
+        cfg_or = load_config(
+            config_path=cfg_file,
+            cwd=tmp_path,
+            environ={"API_PROVIDER": "openrouter"},
+        )
+        assert cfg_or.models.provider == "openrouter"
+        assert cfg_or.models.stage1 == "openai/gpt-6-luna"
+        assert cfg_or.models.stage2 == "anthropic/claude-sonnet-5.6"
+        assert cfg_or.require_api_key() == "or-dotenv-key"
+
+        # Invalid API_PROVIDER raises ConfigError
+        with pytest.raises(ConfigError, match="API_PROVIDER"):
+            load_config(
+                config_path=cfg_file,
+                cwd=tmp_path,
+                environ={"API_PROVIDER": "invalid-provider"},
+            )
 
     def test_google_provider_defaults_models_when_unspecified(self, tmp_path: Path) -> None:
         google_toml = tmp_path / "google.toml"
@@ -100,7 +173,7 @@ class TestConfigSearchOrderAndDefaults:
         c_user = load_config(cwd=empty_cwd, user_config_path=user_cfg, environ={})
         assert c_user.config_source == user_cfg
         assert c_user.models.stage1 == "user-flash"
-        assert c_user.models.stage2 == "anthropic/claude-sonnet-5.6"  # partial override preserves defaults
+        assert c_user.models.stage2 == "claude-sonnet-5-6"  # partial override preserves defaults
 
         # 2. ./config.toml beats ~/.config/economist-curator/config.toml
         c_cwd = load_config(cwd=cwd_dir, user_config_path=user_cfg, environ={})
@@ -152,6 +225,12 @@ class TestConfigSearchOrderAndDefaults:
 
         with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
             load_config(config_path=leaked_openrouter, cwd=tmp_path, environ={})
+
+        leaked_aihubmix = tmp_path / "leaked_aihubmix.toml"
+        leaked_aihubmix.write_text('aihubmix_api_key = "sk-ahm-secret"\n', encoding="utf-8")
+
+        with pytest.raises(ConfigError, match="AIHUBMIX_API_KEY"):
+            load_config(config_path=leaked_aihubmix, cwd=tmp_path, environ={})
 
     def test_invalid_config_values_raise_config_error(self, tmp_path: Path) -> None:
         bad_vals = tmp_path / "bad_vals.toml"
@@ -220,7 +299,9 @@ class TestDotenvAndApiKey:
     def test_env_var_takes_precedence_over_dotenv(self, tmp_path: Path) -> None:
         env_file = tmp_path / ".env"
         env_file.write_text(
-            "OPENROUTER_API_KEY=or-from-dotenv\nGEMINI_API_KEY=gem-from-dotenv\n",
+            "AIHUBMIX_API_KEY=ahm-from-dotenv\n"
+            "OPENROUTER_API_KEY=or-from-dotenv\n"
+            "GEMINI_API_KEY=gem-from-dotenv\n",
             encoding="utf-8",
         )
 
@@ -229,37 +310,43 @@ class TestDotenvAndApiKey:
             user_config_path=tmp_path / "none.toml",
             environ={},
         )
-        assert cfg_from_dotenv.require_api_key() == "or-from-dotenv"
+        assert cfg_from_dotenv.require_api_key() == "ahm-from-dotenv"
+        assert cfg_from_dotenv.require_api_key("openrouter") == "or-from-dotenv"
         assert cfg_from_dotenv.require_api_key("google") == "gem-from-dotenv"
 
         cfg_from_env = load_config(
             cwd=tmp_path,
             user_config_path=tmp_path / "none.toml",
             environ={
+                "AIHUBMIX_API_KEY": "ahm-from-process-env",
                 "OPENROUTER_API_KEY": "or-from-process-env",
                 "GEMINI_API_KEY": "gem-from-process-env",
             },
         )
-        assert cfg_from_env.require_api_key() == "or-from-process-env"
+        assert cfg_from_env.require_api_key() == "ahm-from-process-env"
+        assert cfg_from_env.require_api_key("openrouter") == "or-from-process-env"
         assert cfg_from_env.require_api_key("google") == "gem-from-process-env"
 
     def test_api_key_is_never_leaked_in_repr_str_or_dump(self, tmp_path: Path) -> None:
         gem_secret = "AIzaSySuperSecretKeyValue12345"
         or_secret = "sk-or-v1-SuperSecretOpenRouterKey98765"
+        ahm_secret = "sk-ahm-SuperSecretAiHubMixKey54321"
         cfg = load_config(
             cwd=tmp_path,
             user_config_path=tmp_path / "none.toml",
             environ={
                 "GEMINI_API_KEY": gem_secret,
                 "OPENROUTER_API_KEY": or_secret,
+                "AIHUBMIX_API_KEY": ahm_secret,
             },
         )
-        for secret in (gem_secret, or_secret):
+        for secret in (gem_secret, or_secret, ahm_secret):
             assert secret not in repr(cfg)
             assert secret not in str(cfg)
             assert secret not in cfg.model_dump_json()
         assert "gemini_api_key" not in cfg.model_dump()
         assert "openrouter_api_key" not in cfg.model_dump()
+        assert "aihubmix_api_key" not in cfg.model_dump()
 
     def test_require_api_key_raises_when_missing(self, tmp_path: Path) -> None:
         cfg = load_config(
@@ -267,8 +354,12 @@ class TestDotenvAndApiKey:
             user_config_path=tmp_path / "none.toml",
             environ={},
         )
-        with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
+        with pytest.raises(ConfigError, match="AIHUBMIX_API_KEY"):
             cfg.require_api_key()
+
+        openrouter_cfg = cfg.with_overrides(provider="openrouter")
+        with pytest.raises(ConfigError, match="OPENROUTER_API_KEY"):
+            openrouter_cfg.require_api_key()
 
         google_cfg = cfg.with_overrides(provider="google")
         with pytest.raises(ConfigError, match="GEMINI_API_KEY"):
@@ -294,11 +385,17 @@ class TestOverridesAndSnapshot:
         assert updated.judging.threshold == 8.5
 
         snap = updated.to_config_snapshot()
-        assert snap.provider == "openrouter"
+        assert snap.provider == "aihubmix"
         assert snap.stage1_model == "custom-flash"
         assert snap.stage2_model == "custom-pro"
         assert snap.threshold == 8.5
         assert snap.stage1_cutoff == 7.5
+
+        or_switched = cfg.with_overrides(provider="openrouter")
+        assert or_switched.models.provider == "openrouter"
+        assert or_switched.models.stage1 == "openai/gpt-6-luna"
+        assert or_switched.models.stage2 == "anthropic/claude-sonnet-5.6"
+        assert or_switched.to_config_snapshot().provider == "openrouter"
 
         google_switched = cfg.with_overrides(provider="google")
         assert google_switched.models.provider == "google"

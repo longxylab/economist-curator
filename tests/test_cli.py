@@ -40,6 +40,11 @@ class TestCliParser:
         assert args.output == Path("/tmp/out")
         assert args.config == Path("/tmp/custom.toml")
         assert args.provider == "google"
+
+        args_ahm = parser.parse_args(["run", "--provider", "aihubmix"])
+        assert args_ahm.provider == "aihubmix"
+        args_or = parser.parse_args(["run", "--provider", "openrouter"])
+        assert args_or.provider == "openrouter"
         assert args.force is True
         assert args.dry_run is True
         assert args.stage1_only is True
@@ -220,14 +225,22 @@ class TestCliRuntimeConfigAndDispatch:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
+        monkeypatch.delenv("API_PROVIDER", raising=False)
+        monkeypatch.delenv("AIHUBMIX_API_KEY", raising=False)
         monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
         monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         monkeypatch.chdir(tmp_path)
         cfg_file = tmp_path / "config.toml"
         cfg_file.write_text("", encoding="utf-8")
 
-        # Default provider is OpenRouter -> requires OPENROUTER_API_KEY
-        code_or = cli.main(["run", "--config", str(cfg_file)])
+        # Default provider is AiHubMix -> requires AIHUBMIX_API_KEY
+        code_ahm = cli.main(["run", "--config", str(cfg_file)])
+        assert code_ahm == 1
+        err_ahm = capsys.readouterr().err
+        assert "aihubmix_api_key" in err_ahm.lower()
+
+        # OpenRouter provider requires OPENROUTER_API_KEY
+        code_or = cli.main(["run", "--provider", "openrouter", "--config", str(cfg_file)])
         assert code_or == 1
         err_or = capsys.readouterr().err
         assert "openrouter_api_key" in err_or.lower()
@@ -970,7 +983,13 @@ class TestPhase4SequentialRunCli:
         return _MockSDK()
 
     def _make_mock_openrouter_sdk(
-        self, *, fail_headline: str | None = None, select_none: bool = False
+        self,
+        *,
+        fail_headline: str | None = None,
+        select_none: bool = False,
+        expected_stage1_model: str = "openai/gpt-6-luna",
+        expected_stage2_model: str = "anthropic/claude-sonnet-5.6",
+        use_top_level_reasoning: bool = False,
     ):
         from types import SimpleNamespace
         import httpx2
@@ -1010,7 +1029,7 @@ class TestPhase4SequentialRunCli:
                     )
 
                 if schema_name == "Stage1Result":
-                    assert model == "openai/gpt-6-luna"
+                    assert model == expected_stage1_model
                     assert isinstance(user_content, str)
                     self.stage1_calls.append(dict(kwargs))
                     if (
@@ -1056,9 +1075,13 @@ class TestPhase4SequentialRunCli:
                     )
 
                 if schema_name == "Stage2LLMOutput":
-                    assert model == "anthropic/claude-sonnet-5.6"
+                    assert model == expected_stage2_model
                     assert "temperature" not in kwargs
-                    assert kwargs.get("extra_body") == {"reasoning": {"effort": "low"}}
+                    if use_top_level_reasoning:
+                        assert kwargs.get("reasoning_effort") == "low"
+                        assert "extra_body" not in kwargs
+                    else:
+                        assert kwargs.get("extra_body") == {"reasoning": {"effort": "low"}}
                     assert isinstance(user_content, list)
                     jpeg_blocks = [
                         b
@@ -1136,9 +1159,11 @@ class TestPhase4SequentialRunCli:
             inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
         )
         cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text("", encoding="utf-8")
+        cfg_file.write_text('[models]\nprovider = "openrouter"\n', encoding="utf-8")
 
         mock_sdk = self._make_mock_openrouter_sdk()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
@@ -1220,9 +1245,11 @@ class TestPhase4SequentialRunCli:
             inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
         )
         cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text("", encoding="utf-8")
+        cfg_file.write_text('[models]\nprovider = "openrouter"\n', encoding="utf-8")
 
         mock_sdk = self._make_mock_openrouter_sdk()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
@@ -1283,9 +1310,11 @@ class TestPhase4SequentialRunCli:
             inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
         )
         cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text("", encoding="utf-8")
+        cfg_file.write_text('[models]\nprovider = "openrouter"\n', encoding="utf-8")
 
         mock_sdk = self._make_mock_openrouter_sdk(fail_headline="Surveying the surveys")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
@@ -1332,10 +1361,12 @@ class TestPhase4SequentialRunCli:
             inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
         )
         cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text("", encoding="utf-8")
+        cfg_file.write_text('[models]\nprovider = "openrouter"\n', encoding="utf-8")
 
         # First run selects 1 article
         sdk_select = self._make_mock_openrouter_sdk(select_none=False)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
@@ -1391,9 +1422,11 @@ class TestPhase4SequentialRunCli:
         doc.close()
 
         cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text("", encoding="utf-8")
+        cfg_file.write_text('[models]\nprovider = "openrouter"\n', encoding="utf-8")
 
         mock_sdk = self._make_mock_openrouter_sdk(select_none=True)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-or-key")
         monkeypatch.setattr(
             cli,
@@ -1405,6 +1438,58 @@ class TestPhase4SequentialRunCli:
         assert code == 0
         assert len(mock_sdk.toc_calls) == 1
         assert len(mock_sdk.stage1_calls) == 1
+
+    def test_aihubmix_default_run_via_dotenv_switch_and_unprefixed_models(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from economist_curator.judging.client import AiHubMixClient
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+        (tmp_path / ".env").write_text(
+            "API_PROVIDER=aihubmix\nAIHUBMIX_API_KEY=test-ahm-key\nOPENROUTER_API_KEY=test-or-key\n",
+            encoding="utf-8",
+        )
+
+        mock_ahm_sdk = self._make_mock_openrouter_sdk(
+            expected_stage1_model="gpt-6-luna",
+            expected_stage2_model="claude-sonnet-5-6",
+            use_top_level_reasoning=True,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
+        monkeypatch.setattr(
+            cli,
+            "create_llm_client",
+            lambda cfg: AiHubMixClient(sdk_client=mock_ahm_sdk),
+        )
+
+        code = cli.main(
+            ["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "gpt-6-luna" in out
+        assert "claude-sonnet-5-6" in out
+        assert len(mock_ahm_sdk.stage1_calls) >= 10
+        assert len(mock_ahm_sdk.stage2_calls) == 2
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+
+        saved = IssueStore(out_dir).load_issue("2026-11-14")
+        assert saved is not None
+        assert saved.config_snapshot.provider == "aihubmix"
+        assert saved.config_snapshot.stage1_model == "gpt-6-luna"
+        assert saved.config_snapshot.stage2_model == "claude-sonnet-5-6"
 
     def test_google_provider_path_remains_intact_via_cli(
         self,
@@ -1424,6 +1509,8 @@ class TestPhase4SequentialRunCli:
         cfg_file.write_text('[models]\nprovider = "google"\n', encoding="utf-8")
 
         mock_google_sdk = self._make_mock_sdk()
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
         monkeypatch.setenv("GEMINI_API_KEY", "test-gem-key")
         monkeypatch.setattr(
             cli,

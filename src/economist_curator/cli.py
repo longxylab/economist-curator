@@ -13,6 +13,7 @@ import pymupdf
 
 from economist_curator.config import AppConfig, ConfigError, load_config
 from economist_curator.judging.client import (
+    AiHubMixClient,
     GeminiClient,
     LLMClient,
     LLMClientError,
@@ -66,8 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="economist-curator",
         description=(
             "Ingest weekly print-layout PDF issues of The Economist, judge articles "
-            "using a two-stage hybrid funnel (OpenRouter active; Google Gemini optional), "
-            "and build a must-read archive (>= 9.0/10)."
+            "using a two-stage hybrid funnel (AiHubMix & OpenRouter switchable via "
+            "API_PROVIDER; Google Gemini optional), and build a must-read archive (>= 9.0/10)."
         ),
     )
     parser.add_argument(
@@ -108,9 +109,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument(
         "--provider",
-        choices=("openrouter", "google"),
+        choices=("aihubmix", "openrouter", "google"),
         default=None,
-        help="Override LLM provider ('openrouter' active default, or 'google').",
+        help="Override LLM provider ('aihubmix' default, 'openrouter', or 'google').",
     )
     run_parser.add_argument(
         "--force",
@@ -328,9 +329,15 @@ def create_gemini_client(config: AppConfig) -> GeminiClient:
 
 
 def create_llm_client(config: AppConfig) -> LLMClient:
-    """Instantiate the active LLM backend client (OpenRouter default, Google intact)."""
+    """Instantiate the active LLM backend client (AiHubMix, OpenRouter, or Google)."""
     if config.models.provider == "google":
         return create_gemini_client(config)
+    if config.models.provider == "aihubmix":
+        api_key = config.require_api_key("aihubmix")
+        return AiHubMixClient(
+            api_key=api_key,
+            base_url=config.models.aihubmix_base_url,
+        )
     api_key = config.require_api_key("openrouter")
     return OpenRouterClient(
         api_key=api_key,

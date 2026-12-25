@@ -1,20 +1,20 @@
 # Economist Curator — Technical Specification
 
 > **Status:** Ready for Implementation  
-> **Target Stack:** Python 3.12+, `uv`, `pymupdf`, `openai` (OpenRouter active, real-time API only), `google-genai` (optional Google provider kept intact), `pydantic`, `pytest`  
+> **Target Stack:** Python 3.12+, `uv`, `pymupdf`, `openai` (AiHubMix & OpenRouter dual channels, real-time API only, switchable via `API_PROVIDER`), `google-genai` (optional Google provider kept intact), `pydantic`, `pytest`  
 > **Project Root:** `/home/draco/economist-curator`
 
 ---
 
 ## 1. Overview & Goals
 
-**Economist Curator** is a local CLI pipeline that ingests weekly full print-layout PDF issues of *The Economist*, extracts and slices individual editorial articles, evaluates each article via **OpenRouter** (active backend, real-time Chat Completions API only — no Batch API; optional Google Gemini backend kept intact) using a **two-stage hybrid judging funnel**, and builds a browsable reading archive of **must-read articles strictly scoring ≥ 9.0 / 10**.
+**Economist Curator** is a local CLI pipeline that ingests weekly full print-layout PDF issues of *The Economist*, extracts and slices individual editorial articles, evaluates each article via **AiHubMix** or **OpenRouter** (dual OpenAI-compatible channels switchable anytime via `API_PROVIDER` in `.env`, default `"aihubmix"`, real-time Chat Completions API only — no Batch API; optional Google Gemini backend kept intact) using a **two-stage hybrid judging funnel**, and builds a browsable reading archive of **must-read articles strictly scoring ≥ 9.0 / 10**.
 
 ### Core Principles
 - **Strict Quality Bar:** Only entire articles that strictly meet **all** 9-point criteria are collected. A weaker issue may yield **0** articles; a strong issue may yield **4+** (no per-issue min/max cap).
-- **Two-Stage Hybrid Funnel (OpenRouter Active, Real-Time API Only):** Both stages are designed with care:
-  - **Stage 1 (High-Recall Screening):** Fast real-time screening model (`openai/gpt-6-luna` on OpenRouter; `gemini-2.5-flash` when `provider = "google"`) over extracted article text to filter out routine coverage without dropping hidden 9+ gems.
-  - **Stage 2 (Strict Multimodal Rubric Judge):** Flagship multimodal judge (`anthropic/claude-sonnet-5.6` on OpenRouter with always-on thinking, `reasoning.effort = "low"` when supported, and **158-DPI JPEG** magazine page images + extracted text; `gemini-2.5-pro` with PDF slice + 158-DPI JPEG fallback when `provider = "google"`) so charts, maps, tables, and *Graphic detail* visuals are evaluated alongside prose.
+- **Two-Stage Hybrid Funnel (AiHubMix & OpenRouter Coexisting, Real-Time API Only):** Both stages are designed with care:
+  - **Stage 1 (High-Recall Screening):** Fast real-time screening model (`gpt-6-luna` on AiHubMix; `openai/gpt-6-luna` on OpenRouter; `gemini-2.5-flash` when `provider = "google"`) over extracted article text to filter out routine coverage without dropping hidden 9+ gems.
+  - **Stage 2 (Strict Multimodal Rubric Judge):** Flagship multimodal judge (`claude-sonnet-5-6` on AiHubMix with top-level `reasoning_effort="low"`, or `anthropic/claude-sonnet-5.6` on OpenRouter with `extra_body={"reasoning": {"effort": "low"}}`, always-on thinking never disabled, no `max_tokens < 1024`, and **158-DPI JPEG** magazine page images + extracted text; `gemini-2.5-pro` with PDF slice + 158-DPI JPEG fallback when `provider = "google"`) so charts, maps, tables, and *Graphic detail* visuals are evaluated alongside prose.
 - **Non-Destructive & Incremental:** Source PDFs in the inbox folder are never modified or moved. Already-processed issues are automatically skipped using lightweight JSON state, and interrupted runs resume at the article level.
 - **Zero-Recompute Rebuilds:** All judged articles (including < 9.0 ones, sub-scores, strengths, and weaknesses) are archived in clean JSON so `index.html` or PDF exports can be regenerated anytime without calling any LLM API.
 
@@ -119,14 +119,14 @@ flowchart TD
 src/economist_curator/
 ├── __init__.py          # Package metadata & CLI entry point main()
 ├── cli.py               # argparse/click CLI commands: run, rebuild, inspect, status
-├── config.py            # Load config.toml + env vars (OPENROUTER_API_KEY / GEMINI_API_KEY) + defaults
+├── config.py            # Load config.toml + .env (API_PROVIDER, AIHUBMIX_API_KEY, OPENROUTER_API_KEY, GEMINI_API_KEY) + defaults
 ├── models.py            # Pydantic schemas for articles, Stage 1/2 outputs, issue state, catalog
 ├── pdf/
 │   ├── discovery.py     # Issue filename/header date parsing, SHA-256 hashing
 │   ├── parser.py        # Contents detection, editorial page classification, article slicing
 │   └── exporter.py      # Full-page PDF extraction, filename sanitization & collision handling
 ├── judging/
-│   ├── client.py        # OpenRouter (openai SDK, real-time only) + Google (google-genai) clients, retries, schema repair, token accounting
+│   ├── client.py        # AiHubMix & OpenRouter (openai SDK, real-time only) + Google (google-genai) clients, retries, schema repair, token accounting
 │   ├── prompts.py       # Load external prompt templates (defaults + user overrides)
 │   ├── stage1.py        # High-recall text screening & multimodal TOC fallback
 │   └── stage2.py        # Strict multimodal rubric judging (158-DPI JPEG / PDF slice + target disambiguation)
@@ -190,9 +190,12 @@ src/economist_curator/
    - When multiple articles share `start_pdf_page`, segment blocks by display-headline anchors (or pass the shared-page text with explicit TOC label hint to Stage 1, which confirms `actual_headline`).
    - Assign a stable deterministic `article_id`: e.g., `{issue_date}_p{printed_start:03d}_{index_on_page:02d}` (e.g., `2026-11-14_p071_01`).
 
-### 5.3 Stage 1B — High-Recall Text Screening (OpenRouter `openai/gpt-6-luna`)
-- **Active Provider & Model:** `config.models.provider = "openrouter"`, `config.models.stage1 = "openai/gpt-6-luna"` via `https://openrouter.ai/api/v1` (or `gemini-2.5-flash` when `provider = "google"`).
-- **Mode:** Real-time API call only (no Batch API) with strict structured JSON output (`response_format` `json_schema` on OpenRouter, with `json_object` fallback + Pydantic repair; `response_mime_type="application/json"` + `response_schema=Stage1Result` on Google).
+### 5.3 Stage 1B — High-Recall Text Screening (AiHubMix `gpt-6-luna` / OpenRouter `openai/gpt-6-luna`)
+- **Active Providers & Models (switchable via `API_PROVIDER` in `.env`):**
+  - `API_PROVIDER="aihubmix"` (default): `https://aihubmix.com/v1`, `AIHUBMIX_API_KEY`, unprefixed `gpt-6-luna`.
+  - `API_PROVIDER="openrouter"`: `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`, `X-Title` header, prefixed `openai/gpt-6-luna`.
+  - `provider = "google"` (kept intact): `GEMINI_API_KEY`, `gemini-2.5-flash`.
+- **Mode:** Real-time API call only (no Batch API) with strict structured JSON output (`response_format` `json_schema` on AiHubMix/OpenRouter, with `json_object` fallback + Pydantic repair; `response_mime_type="application/json"` + `response_schema=Stage1Result` on Google).
 - **Input:**
   - Issue date, section, TOC label, extracted headline/kicker, printed page range, word count, and extracted clean text.
   - Note: If the article starts on a shared page, explicitly instruct Stage 1 to focus only on the article matching `(section, toc_label, headline)`.
@@ -214,16 +217,19 @@ src/economist_curator/
   pass_to_stage2 or (preliminary_score >= config.judging.stage1_cutoff)  # default: 7.5
   ```
 
-### 5.4 Stage 2 — Strict Multimodal Rubric Judge (OpenRouter `anthropic/claude-sonnet-5.6`)
-- **Active Provider & Model:** `config.models.provider = "openrouter"`, `config.models.stage2 = "anthropic/claude-sonnet-5.6"` via `https://openrouter.ai/api/v1` (or `gemini-2.5-pro` when `provider = "google"`).
-- **Mode:** Real-time API call only (no Batch API) with strict structured JSON output (`Stage2LLMOutput` JSON schema + Pydantic validation & up to 2 schema repair retries).
-- **Thinking / Reasoning Behavior (`anthropic/claude-sonnet-5.6`):**
+### 5.4 Stage 2 — Strict Multimodal Rubric Judge (AiHubMix `claude-sonnet-5-6` / OpenRouter `anthropic/claude-sonnet-5.6`)
+- **Active Providers & Models (switchable via `API_PROVIDER` in `.env`):**
+  - `API_PROVIDER="aihubmix"` (default): `https://aihubmix.com/v1`, `AIHUBMIX_API_KEY`, unprefixed `claude-sonnet-5-6`, top-level `reasoning_effort="low"`.
+  - `API_PROVIDER="openrouter"`: `https://openrouter.ai/api/v1`, `OPENROUTER_API_KEY`, `X-Title` header, prefixed `anthropic/claude-sonnet-5.6`, `extra_body={"reasoning": {"effort": "low"}}`.
+  - `provider = "google"` (kept intact): `GEMINI_API_KEY`, `gemini-2.5-pro`.
+- **Mode:** Real-time API call only (no Batch API) with strict structured JSON output (`Stage2LLMOutput` JSON schema + Pydantic validation & up to 2 schema repair retries), omitting `max_tokens` (never `< 1024`).
+- **Thinking / Reasoning Behavior (`claude-sonnet-5-6` / `anthropic/claude-sonnet-5.6`):**
   - Thinking is **always-on**: NEVER pass any parameter disabling thinking (`thinking: {"type": "disabled"}`, `reasoning: {"enabled": false}`, `reasoning: {"effort": "none"}`, or `reasoning: {"max_tokens": 0}`).
-  - Pass `extra_body={"reasoning": {"effort": "low"}}` (configurable via `config.models.stage2_reasoning_effort`, default `"low"`) when supported, with single-retry fallback omitting `reasoning` if an upstream route returns HTTP 400 rejecting it.
-  - Omit `temperature` for `anthropic/claude-sonnet-5.6` (deprecated/unsupported under Anthropic 5.x adaptive thinking).
+  - Pass `reasoning_effort="low"` (AiHubMix) or `extra_body={"reasoning": {"effort": "low"}}` (OpenRouter) when supported, with single-retry fallback omitting reasoning effort if an upstream route returns HTTP 400 rejecting it.
+  - Omit `temperature` for Claude Sonnet 5.6 (deprecated/unsupported under Anthropic 5.x adaptive thinking).
 - **Hybrid Input Payload:**
   1. **Visual Magazine Page Input:**
-     - **OpenRouter (`provider = "openrouter"`, active):** Render every editorial page in `start_pdf_page..end_pdf_page` (excluding skipped ad pages) at **158 DPI JPEG** (`config.judging.stage2_image_dpi = 158`, `jpg_quality = 85`) and attach as OpenAI Chat Completions `image_url` base64 data URLs (`data:image/jpeg;base64,...`).
+     - **AiHubMix & OpenRouter (active channels):** Render every editorial page in `start_pdf_page..end_pdf_page` (excluding skipped ad pages) at **158 DPI JPEG** (`config.judging.stage2_image_dpi = 158`, `jpg_quality = 85`) and attach as OpenAI Chat Completions `image_url` base64 data URLs (`data:image/jpeg;base64,...`).
      - **Google (`provider = "google"`, kept intact):** In-memory lossless PDF slice attached as `types.Part.from_bytes(data=slice_bytes, mime_type="application/pdf")`; if a Long Read slice exceeds `config.judging.max_pdf_mb` (default `15 MB`), render pages at `stage2_image_dpi` (default `158` DPI) JPEG parts instead.
   2. **Target Disambiguation & Extracted Text:** Clearly identify:
      - `target_section`, `target_headline` (from Stage 1 + PDF), `toc_label`, `printed_pages`
@@ -391,8 +397,18 @@ inbox_dir = "~/Desktop/Economists_inbox"
 output_dir = "~/Desktop/The-Economist"
 
 [models]
-# Active LLM backend: "openrouter" (real-time API only, no Batch API) or "google".
-provider = "openrouter"
+# Default provider when API_PROVIDER is not set in env / .env:
+# "aihubmix" (default), "openrouter", or "google" (real-time API only, no Batch API).
+provider = "aihubmix"
+stage2_reasoning_effort = "low"
+
+[models.aihubmix]
+base_url = "https://aihubmix.com/v1"
+stage1 = "gpt-6-luna"
+stage2 = "claude-sonnet-5-6"
+
+[models.openrouter]
+base_url = "https://openrouter.ai/api/v1"
 stage1 = "openai/gpt-6-luna"
 stage2 = "anthropic/claude-sonnet-5.6"
 
@@ -416,7 +432,12 @@ exclude = [
 ]
 ```
 
-- **API Keys:** Read `OPENROUTER_API_KEY` (when `provider = "openrouter"`, active) or `GEMINI_API_KEY` (when `provider = "google"`) from environment variables first, falling back to a local `.env` file (which MUST stay in `.gitignore`). Never store API keys in `config.toml`, commit them, or log them.
+- **Provider Switch & API Keys (`.env` / Environment Variables):**
+  - `API_PROVIDER`: Switch between `"aihubmix"` (default) and `"openrouter"` (or `"google"`) anytime via `.env` or environment variables (overridable via `--provider`).
+  - `AIHUBMIX_API_KEY`: Required when `API_PROVIDER="aihubmix"`.
+  - `OPENROUTER_API_KEY`: Required when `API_PROVIDER="openrouter"`.
+  - `GEMINI_API_KEY`: Required when `provider = "google"`.
+  - Never store API keys in `config.toml`, commit `.env`, or log keys.
 
 ### 7.2 CLI Commands (`economist-curator`)
 
