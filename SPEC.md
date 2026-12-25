@@ -2,7 +2,7 @@
 
 > **Status:** Ready for Implementation  
 > **Target Stack:** Python 3.12+, `uv`, `pymupdf`, `openai` (AiHubMix & OpenRouter dual channels, real-time API only, switchable via `API_PROVIDER`), `google-genai` (optional Google provider kept intact), `pydantic`, `pytest`  
-> **Project Root:** `/home/draco/economist-curator`
+> **Project Root:** `./` (repository root)
 
 ---
 

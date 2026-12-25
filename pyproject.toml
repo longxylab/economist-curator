@@ -1,8 +1,9 @@
 [project]
 name = "economist-curator"
 version = "0.1.0"
-description = "Add your description here"
+description = "Two-stage multimodal LLM curator for weekly print-layout PDF issues of The Economist"
 readme = "README.md"
+license = "MIT"
 authors = [
     { name = "longxylab", email = "363537998+longxylab@users.noreply.github.com" }
 ]

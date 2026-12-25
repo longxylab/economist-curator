@@ -1,0 +1,46 @@
+# Copy this file to `config.toml` and customize your local paths and parameters.
+# Never store API keys here — put API_PROVIDER and *_API_KEY in `.env` (see `.env.example`).
+
+[paths]
+# Directory containing your weekly print-layout PDF issues of The Economist (read-only)
+inbox_dir = "./data/inbox"
+# Output directory for index.html, exported must-read PDFs, and data/ JSON logs
+output_dir = "./data/output"
+
+[models]
+# Default provider when API_PROVIDER is not set in environment / .env:
+# "aihubmix" (default), "openrouter", or "google"
+provider = "aihubmix"
+stage2_reasoning_effort = "low"
+
+[models.aihubmix]
+base_url = "https://aihubmix.com/v1"
+stage1 = "gpt-6-luna"
+stage2 = "claude-sonnet-5-6"
+
+[models.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+stage1 = "openai/gpt-6-luna"
+stage2 = "anthropic/claude-sonnet-5.6"
+
+[judging]
+# Stage 1 score cutoff (0.5-point scale) & per-issue candidate cap (0.0 disables cap)
+stage1_cutoff = 8.0
+stage1_max_pass_rate = 0.35
+# Stage 2 must-read threshold (strictly enforced along with both boolean hard gates)
+threshold = 9.0
+concurrency = 3
+temperature = 0.2
+max_pdf_mb = 15.0
+stage2_image_dpi = 158
+# Optional custom prompt files (leave empty to use bundled Stage 1 / Stage 2 prompts)
+stage1_prompt_file = ""
+stage2_prompt_file = ""
+
+[sections]
+exclude = [
+  "The world this week",
+  "Letters",
+  "Economic & financial indicators",
+  "Crossword",
+]

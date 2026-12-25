@@ -6,10 +6,21 @@ dist/
 wheels/
 *.egg-info
 
-# Virtual environments
+# Virtual environments & caches
 .venv
-
-.env
 .pytest_cache/
-data/raw/
-data/out/
+
+# Local secrets & user configuration (never commit)
+.env
+.env.*
+!.env.example
+config.toml
+
+# Local data, outputs, notes & copyrighted PDFs
+data/
+walkthrough.md
+*.pdf
+*.PDF
+
+# OS noise
+.DS_Store

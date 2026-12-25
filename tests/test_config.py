@@ -57,10 +57,10 @@ class TestConfigSearchOrderAndDefaults:
         assert cfg.openrouter_api_key is None
         assert cfg.gemini_api_key is None
 
-    def test_repo_root_config_toml_supports_both_aihubmix_and_openrouter(
+    def test_repo_root_config_example_toml_supports_both_aihubmix_and_openrouter(
         self, tmp_path: Path
     ) -> None:
-        repo_cfg = Path(__file__).resolve().parent.parent / "config.toml"
+        repo_cfg = Path(__file__).resolve().parent.parent / "config.example.toml"
         assert repo_cfg.is_file()
 
         # Default (API_PROVIDER unset or aihubmix): uses AiHubMix unprefixed models
