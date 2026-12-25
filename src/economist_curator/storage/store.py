@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 from pydantic import ValidationError
 
@@ -129,10 +130,11 @@ def articles_needing_stage2(
 
 
 class IssueStore:
-    """Filesystem repository for per-issue JSON state and compiled catalog JSON."""
+    """Thread-safe filesystem repository for per-issue JSON state and compiled catalog JSON."""
 
     def __init__(self, output_dir: Path | str) -> None:
         self.output_dir = Path(output_dir).expanduser()
+        self._lock = threading.RLock()
 
     @property
     def data_dir(self) -> Path:
@@ -156,23 +158,25 @@ class IssueStore:
 
     def load_issue(self, issue_date: str) -> IssueRecord | None:
         """Load one persisted IssueRecord by YYYY-MM-DD, or return None if absent."""
-        path = self.issue_path(issue_date)
-        if not path.is_file():
-            return None
-        try:
-            raw = path.read_text(encoding="utf-8")
-            return IssueRecord.model_validate_json(raw)
-        except (OSError, ValidationError, ValueError) as exc:
-            raise StoreError(f"Failed to load issue JSON '{path}': {exc}") from exc
+        with self._lock:
+            path = self.issue_path(issue_date)
+            if not path.is_file():
+                return None
+            try:
+                raw = path.read_text(encoding="utf-8")
+                return IssueRecord.model_validate_json(raw)
+            except (OSError, ValidationError, ValueError) as exc:
+                raise StoreError(f"Failed to load issue JSON '{path}': {exc}") from exc
 
     def save_issue(self, issue: IssueRecord) -> Path:
         """Persist an IssueRecord atomically to data/issues/YYYY-MM-DD.json."""
-        path = self.issue_path(issue.issue_date)
-        payload = issue.model_dump_json(indent=2) + "\n"
-        try:
-            return atomic_write_text(path, payload)
-        except OSError as exc:
-            raise StoreError(f"Failed to write issue JSON '{path}': {exc}") from exc
+        with self._lock:
+            path = self.issue_path(issue.issue_date)
+            payload = issue.model_dump_json(indent=2) + "\n"
+            try:
+                return atomic_write_text(path, payload)
+            except OSError as exc:
+                raise StoreError(f"Failed to write issue JSON '{path}': {exc}") from exc
 
     def checkpoint_issue(
         self,
@@ -181,9 +185,10 @@ class IssueStore:
         now: datetime | None = None,
     ) -> Path:
         """Recompute issue status, refresh processed_at, and atomically checkpoint to disk."""
-        issue.update_status()
-        issue.processed_at = now or datetime.now().astimezone()
-        return self.save_issue(issue)
+        with self._lock:
+            issue.update_status()
+            issue.processed_at = now or datetime.now().astimezone()
+            return self.save_issue(issue)
 
     def list_issue_dates(self) -> list[str]:
         """Return chronologically sorted YYYY-MM-DD issue dates present on disk."""
@@ -215,21 +220,23 @@ class IssueStore:
 
     def save_catalog(self, catalog: Catalog) -> Path:
         """Persist a compiled Catalog atomically to data/catalog.json."""
-        payload = catalog.model_dump_json(indent=2) + "\n"
-        try:
-            return atomic_write_text(self.catalog_path, payload)
-        except OSError as exc:
-            raise StoreError(f"Failed to write catalog JSON '{self.catalog_path}': {exc}") from exc
+        with self._lock:
+            payload = catalog.model_dump_json(indent=2) + "\n"
+            try:
+                return atomic_write_text(self.catalog_path, payload)
+            except OSError as exc:
+                raise StoreError(f"Failed to write catalog JSON '{self.catalog_path}': {exc}") from exc
 
     def load_catalog(self) -> Catalog | None:
         """Load data/catalog.json if present, or return None."""
-        if not self.catalog_path.is_file():
-            return None
-        try:
-            raw = self.catalog_path.read_text(encoding="utf-8")
-            return Catalog.model_validate_json(raw)
-        except (OSError, ValidationError, ValueError) as exc:
-            raise StoreError(f"Failed to load catalog JSON '{self.catalog_path}': {exc}") from exc
+        with self._lock:
+            if not self.catalog_path.is_file():
+                return None
+            try:
+                raw = self.catalog_path.read_text(encoding="utf-8")
+                return Catalog.model_validate_json(raw)
+            except (OSError, ValidationError, ValueError) as exc:
+                raise StoreError(f"Failed to load catalog JSON '{self.catalog_path}': {exc}") from exc
 
     def compile_and_save_catalog(
         self,
@@ -238,10 +245,11 @@ class IssueStore:
         generated_at: datetime | None = None,
     ) -> Catalog:
         """Compile Catalog from saved (or supplied) issues and write data/catalog.json atomically."""
-        resolved_issues = list(issues) if issues is not None else self.load_all_issues()
-        catalog = Catalog.from_issues(resolved_issues, generated_at=generated_at)
-        self.save_catalog(catalog)
-        return catalog
+        with self._lock:
+            resolved_issues = list(issues) if issues is not None else self.load_all_issues()
+            catalog = Catalog.from_issues(resolved_issues, generated_at=generated_at)
+            self.save_catalog(catalog)
+            return catalog
 
     def should_skip_issue(
         self,

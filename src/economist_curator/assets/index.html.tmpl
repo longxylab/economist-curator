@@ -338,9 +338,24 @@
       color: var(--muted);
       font-size: 12px;
       user-select: none;
+      list-style: none;
       display: inline-flex;
       align-items: center;
       gap: 4px;
+    }
+
+    details.rubric-details summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.rubric-details summary::before {
+      content: "▸";
+      font-size: 11px;
+      line-height: 1;
+    }
+
+    details.rubric-details[open] > summary::before {
+      content: "▾";
     }
 
     details.rubric-details summary:hover {

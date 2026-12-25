@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 import re
@@ -16,7 +15,6 @@ from economist_curator.judging.client import (
     AiHubMixClient,
     GeminiClient,
     LLMClient,
-    LLMClientError,
     OpenRouterClient,
 )
 from economist_curator.judging.prompts import (
@@ -24,12 +22,6 @@ from economist_curator.judging.prompts import (
     load_stage1_prompt,
     load_stage2_prompt,
 )
-from economist_curator.judging.stage1 import (
-    extract_toc_with_llm,
-    screen_article,
-    select_toc_fallback_pages,
-)
-from economist_curator.judging.stage2 import judge_article
 from economist_curator.models import ArticleRecord, ArticleStatus, IssueRecord, TokenUsage
 from economist_curator.pdf.discovery import (
     DiscoveredIssue,
@@ -44,13 +36,9 @@ from economist_curator.pdf.exporter import (
     prune_unselected_pdfs,
 )
 from economist_curator.pdf.parser import ParsedIssue, parse_issue
+from economist_curator.pipeline import EXIT_INTERRUPTED, run_pipeline
 from economist_curator.storage.html_render import write_index_html
-from economist_curator.storage.store import (
-    IssueStore,
-    StoreError,
-    articles_needing_stage1,
-    articles_needing_stage2,
-)
+from economist_curator.storage.store import IssueStore, StoreError
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -401,89 +389,6 @@ def _run_dry_run(target: Path, config: AppConfig) -> int:
     return 0 if error_count == 0 else 1
 
 
-def _prune_previous_issue_exports(
-    previous_exported_pdfs: Sequence[str],
-    *,
-    other_issues: Sequence[IssueRecord],
-    output_dir: Path,
-) -> list[str]:
-    """Safely remove previously tracked exports for a force-reprocessed issue."""
-    if not previous_exported_pdfs or not output_dir.exists():
-        return []
-
-    resolved_out = output_dir.resolve()
-    protected = {
-        article.exported_pdf.casefold()
-        for other in other_issues
-        for article in other.articles
-        if article.selected and article.exported_pdf
-    }
-    removed: list[str] = []
-    for filename in previous_exported_pdfs:
-        if Path(filename).name != filename or filename in {".", ".."}:
-            continue
-        if filename.casefold() in protected:
-            continue
-        candidate = output_dir / filename
-        try:
-            if candidate.is_file() and candidate.resolve().parent == resolved_out:
-                candidate.unlink()
-                removed.append(filename)
-        except OSError:
-            continue
-    return removed
-
-
-def _compute_shared_pdf_pages(articles: Sequence[ArticleRecord]) -> set[int]:
-    """Return 1-based PDF page numbers shared by more than one article."""
-    counts: Counter[int] = Counter()
-    for article in articles:
-        for pno in article.resolved_pdf_pages:
-            counts[pno] += 1
-    return {pno for pno, count in counts.items() if count > 1}
-
-
-def _parse_issue_with_toc_fallback(
-    discovered: DiscoveredIssue,
-    *,
-    config: AppConfig,
-    client: LLMClient,
-) -> tuple[ParsedIssue, int, int]:
-    """Parse an issue PDF, invoking Stage 1 multimodal TOC fallback if needed."""
-    parsed = parse_issue(
-        discovered.path,
-        sections_config=config.sections,
-        discovered=discovered,
-    )
-    if not parsed.needs_toc_llm_fallback:
-        return parsed, 0, 0
-
-    doc = pymupdf.open(discovered.path)
-    try:
-        fallback_pages = select_toc_fallback_pages(doc, parsed)
-        if not fallback_pages:
-            return parsed, 0, 0
-        toc_res = extract_toc_with_llm(
-            client,
-            doc,
-            contents_pages=fallback_pages,
-            config=config,
-        )
-    finally:
-        doc.close()
-
-    if not toc_res.parsed:
-        return parsed, toc_res.input_tokens, toc_res.output_tokens
-
-    reparsed = parse_issue(
-        discovered.path,
-        sections_config=config.sections,
-        discovered=discovered,
-        toc_override=toc_res.parsed,
-    )
-    return reparsed, toc_res.input_tokens, toc_res.output_tokens
-
-
 def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
     """Handler for `economist-curator run`."""
     target = Path(args.target).expanduser() if args.target else config.paths.inbox_dir
@@ -498,350 +403,15 @@ def cmd_run(args: argparse.Namespace, config: AppConfig) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    try:
-        discovery = discover_inbox(target)
-    except PdfDiscoveryError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
-    if not discovery.issues and not discovery.errors:
-        print(f"No PDF files found in {target}.")
-        return 0
-
-    store = IssueStore(config.paths.output_dir)
-    total = len(discovery.issues)
-    issues_processed = 0
-    issues_skipped = 0
-    issues_failed = 0
-    total_screened = 0
-    total_judged = 0
-    total_selected = 0
-    total_article_failures = 0
-    run_usage = TokenUsage()
-
-    for idx, discovered in enumerate(discovery.issues, start=1):
-        try:
-            should_skip = store.should_skip_issue(
-                discovered.issue_date,
-                discovered.source_sha256,
-                force=bool(args.force),
-            )
-        except StoreError as exc:
-            issues_failed += 1
-            print(f"Error reading state for '{discovered.filename}': {exc}", file=sys.stderr)
-            continue
-
-        if should_skip:
-            issues_skipped += 1
-            print(f"[{idx}/{total}] {discovered.issue_date} -> skipped (already completed)")
-            continue
-
-        try:
-            parsed, toc_in, toc_out = _parse_issue_with_toc_fallback(
-                discovered,
-                config=config,
-                client=client,
-            )
-        except LLMClientError as exc:
-            run_usage.stage1_input_tokens += exc.input_tokens
-            run_usage.stage1_output_tokens += exc.output_tokens
-            issues_failed += 1
-            print(
-                f"Error extracting TOC via LLM fallback for '{discovered.filename}': {exc}",
-                file=sys.stderr,
-            )
-            continue
-        except (pymupdf.FileDataError, RuntimeError, OSError, ValueError) as exc:
-            issues_failed += 1
-            print(f"Error parsing '{discovered.filename}': {exc}", file=sys.stderr)
-            continue
-
-        run_usage.stage1_input_tokens += toc_in
-        run_usage.stage1_output_tokens += toc_out
-
-        if not parsed.articles:
-            issues_failed += 1
-            print(
-                f"Error: Could not extract any editorial articles from '{discovered.filename}' "
-                f"({discovered.issue_date}); skipping issue.",
-                file=sys.stderr,
-            )
-            continue
-
-        try:
-            plan = store.prepare_issue_for_run(
-                issue_date=parsed.issue_date,
-                source_filename=parsed.source_filename,
-                source_sha256=parsed.source_sha256,
-                page_count=parsed.page_count,
-                extracted_articles=[item.record for item in parsed.articles],
-                config_snapshot=config.to_config_snapshot(),
-                force=bool(args.force),
-            )
-        except StoreError as exc:
-            issues_failed += 1
-            print(f"Error preparing state for {parsed.issue_date}: {exc}", file=sys.stderr)
-            continue
-
-        issue = plan.issue
-        issue.usage.stage1_input_tokens += toc_in
-        issue.usage.stage1_output_tokens += toc_out
-
-        extracted_by_id = {item.record.article_id: item for item in parsed.articles}
-        shared_pdf_pages = _compute_shared_pdf_pages(issue.articles)
-        articles_by_pdf_page: dict[int, list[ArticleRecord]] = {}
-        for art in issue.articles:
-            for pno in art.resolved_pdf_pages:
-                articles_by_pdf_page.setdefault(pno, []).append(art)
-
-        def _is_shared_article(art: ArticleRecord) -> bool:
-            ext = extracted_by_id.get(art.article_id)
-            if ext is not None and ext.shared_start_page:
-                return True
-            return any(pno in shared_pdf_pages for pno in art.resolved_pdf_pages)
-
-        def _neighbor_headlines(art: ArticleRecord) -> list[str]:
-            seen_ids: set[str] = {art.article_id}
-            neighbors: list[str] = []
-            for pno in art.resolved_pdf_pages:
-                for other in articles_by_pdf_page.get(pno, ()):
-                    if other.article_id in seen_ids:
-                        continue
-                    seen_ids.add(other.article_id)
-                    neighbors.append(other.display_headline)
-            return neighbors
-
-        resume_note = " (resumed)" if plan.resumed else ""
-        print(
-            f"[{idx}/{total}] {issue.issue_date} ({issue.page_count} pp.) -> "
-            f"{len(issue.articles)} articles extracted{resume_note}"
-        )
-
-        try:
-            store.checkpoint_issue(issue)
-        except StoreError as exc:
-            issues_failed += 1
-            print(f"Error checkpointing {issue.issue_date}: {exc}", file=sys.stderr)
-            continue
-
-        # Stage 1B: Sequential high-recall text screening
-        pending_stage1 = articles_needing_stage1(
-            issue,
-            stage1_cutoff=config.judging.stage1_cutoff,
-        )
-        for article in pending_stage1:
-            extracted = extracted_by_id.get(article.article_id)
-            body_text = extracted.body_text if extracted is not None else ""
-            try:
-                s1_res = screen_article(
-                    client,
-                    article,
-                    body_text,
-                    issue_date=issue.issue_date,
-                    config=config,
-                    system_prompt=stage1_prompt,
-                    shared_page=_is_shared_article(article),
-                    neighbor_headlines=_neighbor_headlines(article),
-                )
-            except LLMClientError as exc:
-                article.status = ArticleStatus.FAILED
-                article.error = f"Stage 1 failed: {exc}"
-                issue.usage.stage1_input_tokens += exc.input_tokens
-                issue.usage.stage1_output_tokens += exc.output_tokens
-                run_usage.stage1_input_tokens += exc.input_tokens
-                run_usage.stage1_output_tokens += exc.output_tokens
-                total_article_failures += 1
-                print(
-                    f"  Stage 1 error [{article.article_id} {article.headline}]: {exc}",
-                    file=sys.stderr,
-                )
-            else:
-                article.apply_stage1(s1_res.parsed, cutoff=config.judging.stage1_cutoff)
-                issue.usage.stage1_input_tokens += s1_res.input_tokens
-                issue.usage.stage1_output_tokens += s1_res.output_tokens
-                run_usage.stage1_input_tokens += s1_res.input_tokens
-                run_usage.stage1_output_tokens += s1_res.output_tokens
-                total_screened += 1
-
-            try:
-                store.checkpoint_issue(issue)
-            except StoreError as exc:
-                print(
-                    f"Warning: Failed to checkpoint {issue.issue_date} after Stage 1: {exc}",
-                    file=sys.stderr,
-                )
-
-        s1_done = sum(1 for a in issue.articles if a.stage1 is not None)
-        s1_candidates = sum(
-            1
-            for a in issue.articles
-            if a.stage1 is not None
-            and a.stage1.should_advance(cutoff=config.judging.stage1_cutoff)
-        )
-        s1_pct = round((s1_candidates / len(issue.articles)) * 100) if issue.articles else 0
-        print(
-            f"Stage 1 ({config.models.stage1}): {s1_done}/{len(issue.articles)} done -> "
-            f"{s1_candidates} candidates ({s1_pct}%)"
-        )
-
-        if args.stage1_only:
-            try:
-                store.checkpoint_issue(issue)
-                all_issues = store.load_all_issues()
-                catalog = store.compile_and_save_catalog(all_issues)
-                write_index_html(catalog, store.index_html_path)
-            except (StoreError, OSError) as exc:
-                issues_failed += 1
-                print(f"Error saving catalog after Stage 1: {exc}", file=sys.stderr)
-                continue
-            issues_processed += 1
-            continue
-
-        # Stage 2: Sequential strict multimodal rubric judging
-        pending_stage2 = articles_needing_stage2(
-            issue,
-            stage1_cutoff=config.judging.stage1_cutoff,
-        )
-        exported_now = 0
-        try:
-            src_doc = pymupdf.open(discovered.path)
-        except (pymupdf.FileDataError, RuntimeError, OSError) as exc:
-            issues_failed += 1
-            print(f"Error reopening '{discovered.filename}' for Stage 2: {exc}", file=sys.stderr)
-            continue
-
-        try:
-            for article in pending_stage2:
-                extracted = extracted_by_id.get(article.article_id)
-                body_text = extracted.body_text if extracted is not None else ""
-                try:
-                    s2_res = judge_article(
-                        client,
-                        src_doc,
-                        article,
-                        body_text,
-                        issue_date=issue.issue_date,
-                        config=config,
-                        system_prompt=stage2_prompt,
-                        shared_page=_is_shared_article(article),
-                        neighbor_headlines=_neighbor_headlines(article),
-                    )
-                except (LLMClientError, ValueError, pymupdf.FileDataError, RuntimeError) as exc:
-                    article.status = ArticleStatus.FAILED
-                    article.error = f"Stage 2 failed: {exc}"
-                    if isinstance(exc, LLMClientError):
-                        issue.usage.stage2_input_tokens += exc.input_tokens
-                        issue.usage.stage2_output_tokens += exc.output_tokens
-                        run_usage.stage2_input_tokens += exc.input_tokens
-                        run_usage.stage2_output_tokens += exc.output_tokens
-                    total_article_failures += 1
-                    print(
-                        f"  Stage 2 error [{article.article_id} {article.display_headline}]: {exc}",
-                        file=sys.stderr,
-                    )
-                else:
-                    article.apply_stage2(s2_res.parsed, threshold=config.judging.threshold)
-                    issue.usage.stage2_input_tokens += s2_res.input_tokens
-                    issue.usage.stage2_output_tokens += s2_res.output_tokens
-                    run_usage.stage2_input_tokens += s2_res.input_tokens
-                    run_usage.stage2_output_tokens += s2_res.output_tokens
-                    total_judged += 1
-
-                try:
-                    store.checkpoint_issue(issue)
-                except StoreError as exc:
-                    print(
-                        f"Warning: Failed to checkpoint {issue.issue_date} after Stage 2: {exc}",
-                        file=sys.stderr,
-                    )
-
-            s2_total = sum(
-                1
-                for a in issue.articles
-                if a.status in {ArticleStatus.SCREENED_IN, ArticleStatus.JUDGED}
-                or (
-                    a.status == ArticleStatus.FAILED
-                    and a.stage1 is not None
-                    and a.stage1.should_advance(cutoff=config.judging.stage1_cutoff)
-                )
-            )
-            s2_done = sum(1 for a in issue.articles if a.status == ArticleStatus.JUDGED)
-            issue_selected_count = len(issue.selected_articles)
-            print(
-                f"Stage 2 ({config.models.stage2}): {s2_done}/{s2_total} done -> "
-                f"{issue_selected_count} selected (>= {config.judging.threshold:.1f})"
-            )
-
-            # Stage 3: Export selected standalone full-page PDFs
-            existing_all = store.load_all_issues()
-            other_issues = [item for item in existing_all if item.issue_date != issue.issue_date]
-            if args.force and plan.previous_exported_pdfs:
-                _prune_previous_issue_exports(
-                    plan.previous_exported_pdfs,
-                    other_issues=other_issues,
-                    output_dir=store.output_dir,
-                )
-
-            ownership = build_exported_pdf_ownership([*other_issues, issue])
-            for article in issue.articles:
-                if not article.selected:
-                    continue
-                if (
-                    not args.force
-                    and article.exported_pdf
-                    and (store.output_dir / article.exported_pdf).is_file()
-                ):
-                    continue
-                try:
-                    exported_name = export_article_pdf(
-                        src_doc,
-                        article,
-                        issue_date=issue.issue_date,
-                        output_dir=store.output_dir,
-                        existing_owners=ownership,
-                    )
-                    article.exported_pdf = exported_name
-                    exported_now += 1
-                except PdfExportError as exc:
-                    print(
-                        f"Warning: Failed to export '{article.display_headline}' "
-                        f"({article.article_id}): {exc}",
-                        file=sys.stderr,
-                    )
-        finally:
-            src_doc.close()
-
-        try:
-            store.checkpoint_issue(issue)
-            all_issues = store.load_all_issues()
-            catalog = store.compile_and_save_catalog(all_issues)
-            write_index_html(catalog, store.index_html_path)
-        except (StoreError, OSError) as exc:
-            issues_failed += 1
-            print(f"Error updating catalog for {issue.issue_date}: {exc}", file=sys.stderr)
-            continue
-
-        print(f"Exported {exported_now} PDF(s), updated index.html")
-        issues_processed += 1
-        total_selected += len(issue.selected_articles)
-
-    for failure in discovery.errors:
-        print(f"Error discovering '{failure.path.name}': {failure.error}", file=sys.stderr)
-
-    print(
-        f"Run complete: {issues_processed} processed, {issues_skipped} skipped, "
-        f"{issues_failed + len(discovery.errors)} failed | "
-        f"Articles: {total_screened} screened, {total_judged} judged, "
-        f"{total_selected} selected, {total_article_failures} article failure(s)"
+    return run_pipeline(
+        target,
+        config=config,
+        client=client,
+        stage1_prompt=stage1_prompt,
+        stage2_prompt=stage2_prompt,
+        force=bool(args.force),
+        stage1_only=bool(args.stage1_only),
     )
-    print(
-        f"Tokens ({config.models.stage1}): "
-        f"{run_usage.stage1_input_tokens:,} in / {run_usage.stage1_output_tokens:,} out | "
-        f"({config.models.stage2}): "
-        f"{run_usage.stage2_input_tokens:,} in / {run_usage.stage2_output_tokens:,} out"
-    )
-    has_errors = bool(discovery.errors or issues_failed or total_article_failures)
-    return 1 if has_errors else 0
 
 
 def _find_source_pdf_for_issue(
@@ -1129,7 +699,7 @@ def cmd_inspect(args: argparse.Namespace, config: AppConfig) -> int:
             sections_config=config.sections,
             discovered=discovered,
         )
-    except PdfDiscoveryError as exc:
+    except (PdfDiscoveryError, pymupdf.FileDataError, RuntimeError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
@@ -1298,14 +868,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1
 
-    if args.command == "run":
-        return cmd_run(args, config)
-    if args.command == "rebuild":
-        return cmd_rebuild(args, config)
-    if args.command == "inspect":
-        return cmd_inspect(args, config)
-    if args.command == "status":
-        return cmd_status(args, config)
+    try:
+        if args.command == "run":
+            return cmd_run(args, config)
+        if args.command == "rebuild":
+            return cmd_rebuild(args, config)
+        if args.command == "inspect":
+            return cmd_inspect(args, config)
+        if args.command == "status":
+            return cmd_status(args, config)
+    except KeyboardInterrupt:
+        print("Interrupted by user.", file=sys.stderr)
+        return EXIT_INTERRUPTED
 
     print(f"Unknown command: {args.command}", file=sys.stderr)
     return 2
