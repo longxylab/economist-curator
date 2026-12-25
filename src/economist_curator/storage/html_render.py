@@ -11,6 +11,12 @@ from economist_curator.models import Catalog, CatalogEntry
 from economist_curator.storage.store import atomic_write_text
 
 _DEFAULT_TITLE = "The Economist 精选归档"
+_LOCAL_FOOTER_HTML = "Economist Curator · 纯本地静态归档（离线可打开）"
+_PUBLIC_REPO_URL = "https://github.com/longxylab/economist-curator"
+_PUBLIC_FOOTER_HTML = (
+    f'Powered by <a href="{_PUBLIC_REPO_URL}" '
+    'target="_blank" rel="noopener noreferrer">economist-curator</a>'
+)
 
 
 def _load_template() -> str:
@@ -67,7 +73,7 @@ def _render_section_options(entries: list[CatalogEntry]) -> str:
     return "\n          ".join(options)
 
 
-def _render_article_row(entry: CatalogEntry) -> str:
+def _render_article_row(entry: CatalogEntry, *, include_pdf_links: bool = True) -> str:
     article_id_attr = html.escape(entry.article_id, quote=True)
     section_attr = html.escape(entry.section, quote=True)
     section_text = html.escape(entry.section)
@@ -80,17 +86,20 @@ def _render_article_row(entry: CatalogEntry) -> str:
     score_cell_class = "col-score is-high" if is_high else "col-score"
     score_html = f"<strong>{score_str}</strong>" if is_high else f'<span class="score-val">{score_str}</span>'
 
-    if entry.exported_pdf:
-        encoded_href = quote(entry.exported_pdf, safe="")
-        title_html = (
-            f'<a class="article-link" href="{html.escape(encoded_href, quote=True)}" '
-            f'target="_blank" rel="noopener">{headline_text}</a>'
-        )
+    if include_pdf_links:
+        if entry.exported_pdf:
+            encoded_href = quote(entry.exported_pdf, safe="")
+            title_html = (
+                f'<a class="article-link" href="{html.escape(encoded_href, quote=True)}" '
+                f'target="_blank" rel="noopener">{headline_text}</a>'
+            )
+        else:
+            title_html = (
+                f'<span class="article-title-plain">{headline_text}</span>'
+                f'<span class="pdf-missing-note">(PDF 未导出)</span>'
+            )
     else:
-        title_html = (
-            f'<span class="article-title-plain">{headline_text}</span>'
-            f'<span class="pdf-missing-note">(PDF 未导出)</span>'
-        )
+        title_html = f'<span class="article-title-plain">{headline_text}</span>'
 
     kicker_html = (
         f'<span class="article-kicker">{html.escape(entry.kicker)}</span>'
@@ -160,14 +169,23 @@ def _render_article_row(entry: CatalogEntry) -> str:
     )
 
 
-def render_index_html(catalog: Catalog, *, title: str = _DEFAULT_TITLE) -> str:
+def render_index_html(
+    catalog: Catalog,
+    *,
+    title: str = _DEFAULT_TITLE,
+    include_pdf_links: bool = True,
+) -> str:
     """Render a self-contained static HTML catalog from a compiled ``Catalog``."""
     entries = list(catalog.selected_articles)
     template = _load_template()
 
     generated_display = catalog.generated_at.strftime("%Y-%m-%d %H:%M")
-    rows_html = "\n".join(_render_article_row(entry) for entry in entries)
+    rows_html = "\n".join(
+        _render_article_row(entry, include_pdf_links=include_pdf_links)
+        for entry in entries
+    )
     empty_state_class = " hidden" if entries else ""
+    footer_html = _LOCAL_FOOTER_HTML if include_pdf_links else _PUBLIC_FOOTER_HTML
 
     replacements = {
         "{{TITLE}}": html.escape(title),
@@ -178,6 +196,7 @@ def render_index_html(catalog: Catalog, *, title: str = _DEFAULT_TITLE) -> str:
         "{{SECTION_OPTIONS}}": _render_section_options(entries),
         "{{TABLE_ROWS}}": rows_html,
         "{{EMPTY_STATE_CLASS}}": empty_state_class,
+        "{{FOOTER_HTML}}": footer_html,
     }
 
     rendered = template
@@ -191,7 +210,12 @@ def write_index_html(
     output_path: Path | str,
     *,
     title: str = _DEFAULT_TITLE,
+    include_pdf_links: bool = True,
 ) -> Path:
     """Render and atomically write ``index.html`` to ``output_path``."""
-    content = render_index_html(catalog, title=title)
+    content = render_index_html(
+        catalog,
+        title=title,
+        include_pdf_links=include_pdf_links,
+    )
     return atomic_write_text(output_path, content)

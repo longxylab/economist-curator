@@ -437,3 +437,102 @@ class TestHtmlCatalogRenderer:
         assert "Unexported Gem" in html_out
         assert "PDF 未导出" in html_out
         assert 'href="None"' not in html_out
+
+    def test_public_mode_omits_pdf_links_and_preserves_all_other_markup(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        a_high = _make_selected_article(
+            article_id="2026-11-14_p071_01",
+            headline='Surveying the surveys <script>alert("xss")</script>',
+            section="International",
+            printed_start=71,
+            printed_end=73,
+            scores=(3.0, 3.0, 2.0, 1.5),
+            standout="一手跨国数据拆解误差来源。",
+            weakness="对发展中国家样本偏差讨论偏少。",
+            reason="用 49 个国家的 469 场选举检验民调。",
+            exported_pdf="Surveying the surveys #1.pdf",
+        )
+        a_no_pdf = _make_selected_article(
+            article_id="2025-10-04_p003_01",
+            headline="After drought, the deluge",
+            section="Special report",
+            is_supplement=True,
+            printed_start=3,
+            printed_end=5,
+            scores=(3.0, 2.5, 2.0, 1.5),
+            standout="气候基础设施投资的系统账本。",
+            weakness="个别区域预测缺乏敏感性分析。",
+            reason="系统梳理水资源与电网资本开支周期。",
+            exported_pdf="After drought, the deluge.pdf",
+        )
+        a_unexported = _make_selected_article(
+            article_id="2025-09-05_p010_01",
+            headline="Unexported Public Gem",
+            section="Business",
+            printed_start=10,
+            printed_end=12,
+            scores=(3.0, 3.0, 1.5, 1.5),
+            standout="深度产业分析。",
+            weakness="样本集中在北美。",
+            reason="剖析供应链重构的财务影响。",
+            exported_pdf=None,
+        )
+
+        catalog_with_pdfs = Catalog.from_issues(
+            [_make_issue("2025-10-04", [a_no_pdf]), _make_issue("2026-11-14", [a_high])],
+            generated_at=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+        )
+        local_html = render_index_html(catalog_with_pdfs, include_pdf_links=True)
+        public_html = render_index_html(catalog_with_pdfs, include_pdf_links=False)
+
+        # Public HTML uses .article-title-plain with no .article-link, no .pdf href, no missing note
+        assert (
+            '<span class="article-title-plain">'
+            'Surveying the surveys &lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;'
+            "</span>"
+        ) in public_html
+        assert '<span class="article-title-plain">After drought, the deluge</span>' in public_html
+        assert 'class="article-link"' not in public_html
+        public_body = public_html.split("<body>", 1)[1]
+        assert ".pdf" not in public_body.lower()
+        assert re.search(r'href="[^"]*\.pdf"', public_html, re.IGNORECASE) is None
+        assert 'class="pdf-missing-note"' not in public_body
+        assert "PDF 未导出" not in public_body
+
+        # Public HTML includes source repo attribution link in footer; local HTML stays strictly offline
+        assert "https://github.com/longxylab/economist-curator" in public_html
+        assert "Powered by" in public_html
+        assert "https://" not in local_html
+        assert "纯本地静态归档" in local_html
+
+        # Aside from replacing local PDF links with .article-title-plain and the public footer link,
+        # all styles, scores, reasons, details panels, and search/sort JS stay byte-for-byte identical.
+        expected_public = re.sub(
+            r'<a class="article-link" href="[^"]+" target="_blank" rel="noopener">(.*?)</a>',
+            r'<span class="article-title-plain">\1</span>',
+            local_html,
+        ).replace(
+            "Economist Curator · 纯本地静态归档（离线可打开）",
+            'Powered by <a href="https://github.com/longxylab/economist-curator" '
+            'target="_blank" rel="noopener noreferrer">economist-curator</a>',
+        )
+        assert public_html == expected_public
+
+        # Even when exported_pdf is None, public mode omits the "(PDF 未导出)" note
+        catalog_unexported = Catalog.from_issues(
+            [_make_issue("2025-09-05", [a_unexported])],
+            generated_at=datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc),
+        )
+        public_unexported = render_index_html(catalog_unexported, include_pdf_links=False)
+        public_unexported_body = public_unexported.split("<body>", 1)[1]
+        assert '<span class="article-title-plain">Unexported Public Gem</span>' in public_unexported_body
+        assert "PDF 未导出" not in public_unexported_body
+        assert 'class="pdf-missing-note"' not in public_unexported_body
+
+        # write_index_html forwards include_pdf_links=False atomically
+        out_path = tmp_path / "public" / "index.html"
+        write_index_html(catalog_with_pdfs, out_path, include_pdf_links=False)
+        assert out_path.read_text(encoding="utf-8") == public_html
+        assert list(out_path.parent.glob("*.tmp")) == []

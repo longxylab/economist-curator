@@ -309,6 +309,7 @@
       font-size: 17px;
       font-weight: 700;
       color: var(--ink);
+      line-height: 1.35;
     }
 
     .pdf-missing-note {
@@ -459,6 +460,16 @@
       font-size: 12px;
     }
 
+    footer.page-footer a {
+      color: inherit;
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    footer.page-footer a:hover {
+      color: var(--accent);
+    }
+
     @media (max-width: 720px) {
       .container {
         padding: 18px 12px 48px;
@@ -530,7 +541,7 @@
     </section>
 
     <footer class="page-footer">
-      Economist Curator · 纯本地静态归档（离线可打开）
+      {{FOOTER_HTML}}
     </footer>
   </main>
 

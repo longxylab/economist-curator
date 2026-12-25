@@ -193,6 +193,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Repair corrupted Stage 1 confirmed_headline values without changing candidate cutoffs.",
     )
+    rebuild_parser.add_argument(
+        "--public-out",
+        type=Path,
+        default=None,
+        help="Directory to also write a public link-free index.html (for GitHub Pages) without copying PDFs.",
+    )
 
     # inspect <TARGET>
     inspect_parser = subparsers.add_parser(
@@ -515,6 +521,15 @@ def _collect_valid_page_headlines_for_issue(
 def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
     """Handler for `economist-curator rebuild` (zero LLM API calls)."""
     store = IssueStore(config.paths.output_dir)
+    public_out_raw = getattr(args, "public_out", None)
+    public_out_dir = Path(public_out_raw).expanduser() if public_out_raw is not None else None
+    if public_out_dir is not None and public_out_dir.resolve() == store.output_dir.resolve():
+        print(
+            "Error: --public-out must be a different directory from --output.",
+            file=sys.stderr,
+        )
+        return 1
+
     try:
         issues = store.load_all_issues()
     except StoreError as exc:
@@ -628,11 +643,18 @@ def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
         finally:
             src_doc.close()
 
+    public_index_path: Path | None = None
     try:
         for issue in issues:
             store.save_issue(issue)
         catalog = store.compile_and_save_catalog(issues)
         write_index_html(catalog, store.index_html_path)
+        if public_out_dir is not None:
+            public_index_path = write_index_html(
+                catalog,
+                public_out_dir / "index.html",
+                include_pdf_links=False,
+            )
     except (StoreError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -661,6 +683,8 @@ def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
         f"{len(pruned)} pruned."
     )
     print(f"Updated {store.catalog_path} and {store.index_html_path}.")
+    if public_index_path is not None:
+        print(f"Generated public catalog at {public_index_path}.")
     return 0
 
 

@@ -82,6 +82,9 @@ class TestCliParser:
 
     def test_rebuild_command_parses_all_flags(self) -> None:
         parser = cli.build_parser()
+        defaults = parser.parse_args(["rebuild"])
+        assert defaults.public_out is None
+
         args = parser.parse_args(
             [
                 "rebuild",
@@ -99,6 +102,8 @@ class TestCliParser:
                 "8.0",
                 "--stage1-max-pass-rate",
                 "0.35",
+                "--public-out",
+                "/tmp/public",
             ]
         )
         assert args.command == "rebuild"
@@ -110,6 +115,7 @@ class TestCliParser:
         assert args.retriage is True
         assert args.stage1_cutoff == 8.0
         assert args.stage1_max_pass_rate == 0.35
+        assert args.public_out == Path("/tmp/public")
 
     def test_inspect_command_requires_target_and_parses_flags(self) -> None:
         parser = cli.build_parser()
@@ -824,6 +830,91 @@ class TestPhase3RebuildInspectStatusCli:
         )
         assert code_warn == 0
         assert "warning" in capsys.readouterr().err.lower()
+
+    def test_rebuild_public_out_generates_plain_html_without_copying_pdfs(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        public_dir = tmp_path / "public-picks"
+        self._seed_saved_issues(inbox, out_dir)
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        code = cli.main(
+            [
+                "rebuild",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--threshold",
+                "9.0",
+                "--public-out",
+                str(public_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        stdout = capsys.readouterr().out
+        assert str(public_dir / "index.html") in stdout
+
+        # Local output directory retains full local export behavior (PDFs, data/, linked index.html)
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
+        assert (out_dir / "Billion-dollar baby.pdf").is_file()
+        assert (out_dir / "data" / "catalog.json").is_file()
+        local_html = (out_dir / "index.html").read_text(encoding="utf-8")
+        assert 'href="Surveying%20the%20surveys.pdf"' in local_html
+        assert 'href="Billion-dollar%20baby.pdf"' in local_html
+
+        # Public output directory contains ONLY index.html (zero PDFs, zero data/)
+        assert public_dir.is_dir()
+        assert sorted(p.name for p in public_dir.iterdir()) == ["index.html"]
+        public_html = (public_dir / "index.html").read_text(encoding="utf-8")
+
+        assert '<span class="article-title-plain">Surveying the surveys</span>' in public_html
+        assert '<span class="article-title-plain">Billion-dollar baby</span>' in public_html
+        assert 'class="article-link"' not in public_html
+        public_body = public_html.split("<body>", 1)[1]
+        assert ".pdf" not in public_body.lower()
+        assert "PDF 未导出" not in public_body
+        assert "https://github.com/longxylab/economist-curator" in public_body
+        assert "https://github.com/longxylab/economist-curator" not in local_html
+        assert "<strong>9.5</strong>" in public_html
+        assert "用49国469场选举拆解民调误差来源。" in public_html
+        assert '<details class="rubric-details">' in public_html
+        assert 'id="search-input"' in public_html
+
+    def test_rebuild_public_out_rejects_same_directory_as_output(
+        self,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        out_dir = tmp_path / "output"
+        self._seed_saved_issues(inbox, out_dir)
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        code = cli.main(
+            [
+                "rebuild",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--public-out",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 1
+        err = capsys.readouterr().err.lower()
+        assert "--public-out" in err and "--output" in err
 
     def test_status_reports_stale_sha_archived_saved_issue_and_corrupt_pdf(
         self,
