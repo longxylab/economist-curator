@@ -718,3 +718,234 @@ class TestSupplementAndOffsetEdgeCases:
         # 4. Overlapping 7pt vector-map halo copies collapsed (not repeated 40 times)
         assert first.body_text.count("Chad") == 1
         assert first.record.word_count < 40
+
+    def test_shared_page_column_order_no_headline_teleport_and_anchor_slicing(
+        self, tmp_path: Path
+    ) -> None:
+        """Regression for 2026-11-28: Col 2/3 headlines must not teleport to char 0,
+        centered standfirsts must stay with their opener, and shared-page body_text
+        must be sliced to target article boundaries (excluding neighbor captions)."""
+        pdf_path = tmp_path / "The_Economist_Asia_Edition_-_28_November_2026.pdf"
+        doc = pymupdf.open()
+
+        # p. 1 cover, p. 2 ad
+        doc.new_page(width=PAGE_W, height=PAGE_H)
+        doc.new_page(width=PAGE_W, height=PAGE_H)
+
+        # pp. 3-4 Contents
+        c1 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_contents_page_1(
+            c1,
+            printed_page=3,
+            date_label="November 28th 2026",
+            col1_sections=[
+                ("The Americas", [(5, ["A Mexican narco falls"]), (6, ["Colombia's fragile peace"])]),
+                ("Europe", [(7, ["Blinding Ukraine's drones"]), (8, ["The joys of Dutch taxes"])]),
+            ],
+            col2_sections=[
+                ("Business", [(9, ["Schumpeter AI's first bail-out"])]),
+                ("Leaders", [(10, ["First leader"]), (10, ["Second leader"])]),
+            ],
+        )
+        c2 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_contents_page_2(
+            c2,
+            printed_page=4,
+            date_label="November 28th 2026",
+            col1_sections=[],
+            col2_sections=[],
+        )
+
+        # p. 5: Start of Mexico article ("The long war"), continues onto p. 6 Col 1 + Col 2 top
+        p5 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_running_header(p5, printed_page=5, date_label="November 28th 2026", section="The Americas")
+        _put_text(p5, (31.5, 52.0), "Violence in Mexico", fontsize=9.0, color=RED)
+        _put_text(p5, (31.5, 66.0), "The long war", fontsize=18.0, color=INK)
+        for i in range(8):
+            _put_text(
+                p5,
+                (31.5, 110.0 + i * 14.0),
+                f"Sinaloa security paragraph line {i} discusses cartel violence and policing across rural Mexico.",
+                fontsize=9.0,
+                color=INK,
+            )
+        _put_text(p5, (540.5, 723.2), "\u23e9", fontsize=9.0, color=RED)
+
+        # p. 6: Shared page — Col 1 continues Mexico article; Col 2 starts Colombia ("Not a done deal")
+        p6 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_running_header(p6, printed_page=6, date_label="November 28th 2026", section="The Americas")
+        _put_text(p6, (22.5, 52.8), "\u25b8", fontsize=9.0, color=RED)
+        for i in range(6):
+            _put_text(
+                p6,
+                (31.5, 52.8 + i * 14.0),
+                f"Sinaloa continuation line {i} explains why gang murders in Culiacan remain stubbornly high.",
+                fontsize=9.0,
+                color=INK,
+            )
+        _put_text(p6, (31.5, 150.0), "Few have faith justice will run its course in Sinaloa. \u25a0", fontsize=9.0, color=INK)
+        # Col 2: Colombia article starts mid-column!
+        _put_text(p6, (203.5, 222.9), "Colombia", fontsize=9.0, color=RED)
+        _put_text(p6, (203.5, 236.3), "Not a done deal", fontsize=18.0, color=INK)
+        _put_text(p6, (203.5, 283.5), "AGUA BONITA", fontsize=5.0, color=INK)
+        _put_text(
+            p6,
+            (203.5, 298.0),
+            "Ten years after an accord with the FARC, violence is rising again",
+            fontsize=9.0,
+            fontname="tibo",
+            color=INK,
+        )
+        for i in range(8):
+            _put_text(
+                p6,
+                (203.5, 325.0 + i * 14.0),
+                f"Dance music blares in Agua Bonita line {i} where former FARC fighters monitor peace accord gaps.",
+                fontsize=9.0,
+                color=INK,
+            )
+        _put_text(p6, (375.5, 120.0), "Colombia peace implementation continues in column three with Kroc data. \u25a0", fontsize=9.0, color=INK)
+
+        # p. 7: Ukraine drones starts, continues onto p. 8 Col 1 with photo caption "A need for speed"
+        p7 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_running_header(p7, printed_page=7, date_label="November 28th 2026", section="Europe")
+        _put_text(p7, (31.5, 52.0), "Ukraine's Starshield", fontsize=9.0, color=RED)
+        _put_text(p7, (31.5, 66.0), "Who pulled the kill switch?", fontsize=18.0, color=INK)
+        for i in range(6):
+            _put_text(
+                p7,
+                (31.5, 110.0 + i * 14.0),
+                f"Starshield drone line {i} tracks SpaceX terminal speed limits over occupied Ukraine.",
+                fontsize=9.0,
+                color=INK,
+            )
+        _put_text(p7, (540.5, 723.2), "\u23e9", fontsize=9.0, color=RED)
+
+        # p. 8: Shared page — Col 1 finishes Ukraine + photo caption "A need for speed"; Col 2 starts Dutch taxes
+        p8 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_running_header(p8, printed_page=8, date_label="November 28th 2026", section="Europe")
+        _put_text(p8, (22.5, 52.8), "\u25b8", fontsize=9.0, color=RED)
+        for i in range(5):
+            _put_text(
+                p8,
+                (31.5, 52.8 + i * 14.0),
+                f"Ukrainian drone commander line {i} discusses Starshield connectivity and cast-iron trainers.",
+                fontsize=9.0,
+                color=INK,
+            )
+        _put_text(p8, (31.5, 482.8), "says a Ukrainian military source. \u25a0", fontsize=9.0, color=INK)
+        _put_text(p8, (31.5, 722.9), "A need for speed", fontsize=9.0, fontname="hebo", color=INK)
+        # Col 2: Dutch taxes
+        _put_text(p8, (203.5, 52.9), "The Netherlands", fontsize=9.0, color=RED)
+        _put_text(p8, (203.5, 66.2), "Rich-people", fontsize=18.0, color=INK)
+        _put_text(p8, (203.5, 86.2), "problems", fontsize=18.0, color=INK)
+        _put_text(
+            p8,
+            (203.5, 128.0),
+            "The Dutch try to perfect taxing investment income, and fail",
+            fontsize=9.0,
+            fontname="tibo",
+            color=INK,
+        )
+        for i in range(8):
+            _put_text(
+                p8,
+                (203.5, 155.0 + i * 14.0),
+                f"Dutch Box 3 wealth tax line {i} explains unrealized capital gains taxation in Amsterdam.",
+                fontsize=9.0,
+                color=INK,
+            )
+        _put_text(p8, (375.5, 120.0), "Dutch parliament still faces a 22bn euro fiscal shortfall. \u25a0", fontsize=9.0, color=INK)
+
+        # p. 9: Centered column opener (SCHUMPETER) where standfirst sits strictly above all body columns
+        p9 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_running_header(p9, printed_page=9, date_label="November 28th 2026", section="Business")
+        _put_text(p9, (226.4, 46.4), "SCHUMPETER", fontsize=18.0, color=INK)
+        _put_text(p9, (233.8, 66.4), "G-SIB Jensen", fontsize=18.0, fontname="tiit", color=INK)
+        _put_text(
+            p9,
+            (196.1, 117.5),
+            "The great-man theory of corporate bail-outs",
+            fontsize=10.0,
+            fontname="tiit",
+            color=INK,
+        )
+        for i in range(6):
+            _put_text(
+                p9,
+                (31.5, 362.8 + i * 14.0),
+                f"Column one Walter Bagehot bail-out paragraph line {i} sets out central bank lending rules.",
+                fontsize=9.0,
+                color=INK,
+            )
+        for i in range(6):
+            _put_text(
+                p9,
+                (289.5, 142.8 + i * 14.0),
+                f"Column two destruction factor paragraph line {i} examines CEO governance and market intervention.",
+                fontsize=9.0,
+                color=INK,
+            )
+
+        # p. 10: Horizontally stacked 2-column Leaders page
+        p10 = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _add_running_header(p10, printed_page=10, date_label="November 28th 2026", section="Leaders")
+        _put_text(p10, (250.0, 52.5), "Nvidia", fontsize=9.5, color=RED)
+        _put_text(p10, (177.1, 63.7), "The age of impunity", fontsize=24.0, color=INK)
+        for i in range(6):
+            _put_text(p10, (31.5, 129.4 + i * 14.0), f"First leader col1 line {i} about Silicon Valley governance.", fontsize=9.5, color=INK)
+            _put_text(p10, (289.5, 129.4 + i * 14.0), f"First leader col2 line {i} about board oversight.", fontsize=9.5, color=INK)
+        _put_text(p10, (289.5, 240.0), "It is no way to run an economy. \u25a0", fontsize=9.5, color=INK)
+
+        _put_text(p10, (244.2, 536.5), "Red tape in America", fontsize=9.5, color=RED)
+        _put_text(p10, (158.7, 547.7), "A bureaucratic Odyssey", fontsize=24.0, color=INK)
+        for i in range(6):
+            _put_text(p10, (31.5, 613.6 + i * 14.0), f"Second leader col1 line {i} about permitting reform bills.", fontsize=9.5, color=INK)
+            _put_text(p10, (289.5, 613.6 + i * 14.0), f"Second leader col2 line {i} about energy infrastructure.", fontsize=9.5, color=INK)
+
+        doc.save(pdf_path)
+        doc.close()
+
+        parsed = parse_issue(pdf_path)
+        by_hl = {a.record.headline: a for a in parsed.articles}
+
+        # 1. Colombia ("Not a done deal") must NOT include preceding Sinaloa continuation,
+        #    and its headline must sit directly next to Colombia / Agua Bonita / standfirst.
+        colombia = by_hl["Not a done deal"]
+        assert "Not a done deal" in colombia.body_text
+        assert "Dance music blares in Agua Bonita" in colombia.body_text
+        assert "Sinaloa continuation" not in colombia.body_text
+        assert colombia.body_text.index("Not a done deal") < colombia.body_text.index("Dance music blares")
+        assert "Not a done deal" in colombia.page_display_headlines
+
+        # Mexico ("The long war") must NOT leak into Colombia's text on p. 6
+        mexico = by_hl["The long war"]
+        assert "Sinaloa continuation" in mexico.body_text
+        assert "Dance music blares" not in mexico.body_text
+
+        # 2. Dutch taxes ("Rich-people problems") must NOT contain neighboring Ukraine text or
+        #    its photo caption "A need for speed"!
+        dutch = by_hl["Rich-people problems"]
+        assert "Rich-people problems" in dutch.body_text
+        assert "Dutch Box 3 wealth tax" in dutch.body_text
+        assert "A need for speed" not in dutch.body_text
+        assert "Ukrainian drone commander" not in dutch.body_text
+        assert "Rich-people problems" in dutch.page_display_headlines
+
+        # 3. Centered SCHUMPETER standfirst must appear BEFORE Column 1/Column 2 body (not mid-sentence)
+        schumpeter = by_hl["G-SIB Jensen"]
+        assert schumpeter.body_text.index("The great-man theory of corporate bail-outs") < schumpeter.body_text.index(
+            "Column one Walter Bagehot"
+        )
+        assert schumpeter.body_text.index("Column one Walter Bagehot") < schumpeter.body_text.index(
+            "Column two destruction factor"
+        )
+
+        # 4. Horizontally stacked Leaders must cleanly separate top and bottom articles
+        leader1 = by_hl["The age of impunity"]
+        leader2 = by_hl["A bureaucratic Odyssey"]
+        assert "First leader col1" in leader1.body_text
+        assert "Second leader col1" not in leader1.body_text
+        assert "A bureaucratic Odyssey" in leader2.body_text
+        assert "Second leader col1" in leader2.body_text
+        assert "First leader col1" not in leader2.body_text

@@ -11,7 +11,7 @@ import pymupdf
 from economist_curator.config import AppConfig
 from economist_curator.judging.client import LLMCallResult, LLMClient
 from economist_curator.judging.prompts import load_stage1_prompt
-from economist_curator.models import ArticleRecord, Stage1Result
+from economist_curator.models import ArticleRecord, Stage1LLMOutput, Stage1Result
 from economist_curator.pdf.parser import ParsedIssue, TocEntry, _is_supplement_section
 
 _TOC_FALLBACK_SYSTEM_PROMPT = """You are a precise print-magazine Table of Contents extractor for The Economist.
@@ -67,7 +67,7 @@ def build_stage1_payload(
     if article.kicker:
         meta_lines.append(f"Kicker: {article.kicker}")
     if article.standfirst:
-        meta_lines.append(f"Standfirst: {article.standfirst}")
+        meta_lines.append(f"Standfirst (subtitle — NOT headline): {article.standfirst}")
     meta_lines.extend(
         [
             f"Printed pages: {article.printed_pages_display}",
@@ -116,12 +116,19 @@ def screen_article(
         shared_page=shared_page,
         neighbor_headlines=neighbor_headlines,
     )
-    return client.generate_structured(
+    llm_res = client.generate_structured(
         model=config.models.stage1,
         contents=payload,
-        response_schema=Stage1Result,
+        response_schema=Stage1LLMOutput,
         system_instruction=prompt,
         temperature=config.judging.temperature,
+    )
+    return LLMCallResult(
+        parsed=llm_res.parsed.to_stage1_result(),
+        input_tokens=llm_res.input_tokens,
+        output_tokens=llm_res.output_tokens,
+        attempts=llm_res.attempts,
+        repair_attempts=llm_res.repair_attempts,
     )
 
 

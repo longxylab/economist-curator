@@ -33,6 +33,10 @@ class TestCliParser:
                 "gemini-2.5-flash",
                 "--stage2-model",
                 "gemini-2.5-pro",
+                "--stage1-cutoff",
+                "8.0",
+                "--stage1-max-pass-rate",
+                "0.3",
             ]
         )
         assert args.command == "run"
@@ -51,6 +55,8 @@ class TestCliParser:
         assert args.concurrency == 4
         assert args.stage1_model == "gemini-2.5-flash"
         assert args.stage2_model == "gemini-2.5-pro"
+        assert args.stage1_cutoff == 8.0
+        assert args.stage1_max_pass_rate == 0.3
 
     def test_run_command_defaults(self) -> None:
         parser = cli.build_parser()
@@ -88,6 +94,11 @@ class TestCliParser:
                 "--threshold",
                 "8.5",
                 "--prune-unselected",
+                "--retriage",
+                "--stage1-cutoff",
+                "8.0",
+                "--stage1-max-pass-rate",
+                "0.35",
             ]
         )
         assert args.command == "rebuild"
@@ -96,6 +107,9 @@ class TestCliParser:
         assert args.config == Path("/tmp/cfg.toml")
         assert args.threshold == 8.5
         assert args.prune_unselected is True
+        assert args.retriage is True
+        assert args.stage1_cutoff == 8.0
+        assert args.stage1_max_pass_rate == 0.35
 
     def test_inspect_command_requires_target_and_parses_flags(self) -> None:
         parser = cli.build_parser()
@@ -883,7 +897,7 @@ class TestPhase4SequentialRunCli:
                         40,
                     )
 
-                if schema_name == "Stage1Result":
+                if schema_name == "Stage1LLMOutput":
                     assert isinstance(contents, str)
                     self.stage1_calls.append({"model": model, "contents": contents})
                     if (
@@ -899,8 +913,9 @@ class TestPhase4SequentialRunCli:
                     if "Extracted headline: Surveying the surveys" in contents:
                         return _Resp(
                             '{"confirmed_headline": "Surveying the surveys", '
-                            '"article_type": "data_analysis", "preliminary_score": 8.5, '
-                            '"pass_to_stage2": true, "signals": ["dataset"], '
+                            '"article_type": "data_analysis", "signals": ["dataset"], '
+                            '"key_gaps": "发展中国家覆盖较少。", "preliminary_score": 8.5, '
+                            '"pass_to_stage2": true, '
                             '"triage_reason": "跨国选举数据集。"}',
                             500,
                             60,
@@ -908,16 +923,18 @@ class TestPhase4SequentialRunCli:
                     if "Extracted headline: Billion-dollar baby" in contents:
                         return _Resp(
                             '{"confirmed_headline": "Billion-dollar baby", '
-                            '"article_type": "investigation", "preliminary_score": 8.0, '
-                            '"pass_to_stage2": true, "signals": ["case study"], '
+                            '"article_type": "investigation", "signals": ["case study"], '
+                            '"key_gaps": "跨国对比略少。", "preliminary_score": 8.0, '
+                            '"pass_to_stage2": true, '
                             '"triage_reason": "深度商业拆解。"}',
                             450,
                             55,
                         )
                     return _Resp(
                         '{"confirmed_headline": "Routine article", '
-                        '"article_type": "news", "preliminary_score": 6.0, '
-                        '"pass_to_stage2": false, "signals": [], '
+                        '"article_type": "news", "signals": [], '
+                        '"key_gaps": "仅为常规资讯跟进。", "preliminary_score": 6.0, '
+                        '"pass_to_stage2": false, '
                         '"triage_reason": "常规报道。"}',
                         300,
                         40,
@@ -1028,7 +1045,7 @@ class TestPhase4SequentialRunCli:
                         40,
                     )
 
-                if schema_name == "Stage1Result":
+                if schema_name == "Stage1LLMOutput":
                     assert model == expected_stage1_model
                     assert isinstance(user_content, str)
                     self.stage1_calls.append(dict(kwargs))
@@ -1050,8 +1067,9 @@ class TestPhase4SequentialRunCli:
                     if "Extracted headline: Surveying the surveys" in user_content:
                         return _Resp(
                             '{"confirmed_headline": "Surveying the surveys", '
-                            '"article_type": "data_analysis", "preliminary_score": 8.5, '
-                            '"pass_to_stage2": true, "signals": ["dataset"], '
+                            '"article_type": "data_analysis", "signals": ["dataset"], '
+                            '"key_gaps": "发展中国家覆盖略少。", "preliminary_score": 8.5, '
+                            '"pass_to_stage2": true, '
                             '"triage_reason": "跨国选举数据集。"}',
                             500,
                             60,
@@ -1059,16 +1077,18 @@ class TestPhase4SequentialRunCli:
                     if "Extracted headline: Billion-dollar baby" in user_content:
                         return _Resp(
                             '{"confirmed_headline": "Billion-dollar baby", '
-                            '"article_type": "investigation", "preliminary_score": 8.0, '
-                            '"pass_to_stage2": true, "signals": ["case study"], '
+                            '"article_type": "investigation", "signals": ["case study"], '
+                            '"key_gaps": "跨国对比略少。", "preliminary_score": 8.0, '
+                            '"pass_to_stage2": true, '
                             '"triage_reason": "深度商业拆解。"}',
                             450,
                             55,
                         )
                     return _Resp(
                         '{"confirmed_headline": "Routine article", '
-                        '"article_type": "news", "preliminary_score": 6.0, '
-                        '"pass_to_stage2": false, "signals": [], '
+                        '"article_type": "news", "signals": [], '
+                        '"key_gaps": "仅为常规资讯跟进。", "preliminary_score": 6.0, '
+                        '"pass_to_stage2": false, '
                         '"triage_reason": "常规报道。"}',
                         300,
                         40,
@@ -1538,6 +1558,129 @@ class TestPhase4SequentialRunCli:
         assert saved.config_snapshot.provider == "google"
         assert saved.config_snapshot.stage1_model == "gemini-2.5-flash"
         assert saved.config_snapshot.stage2_model == "gemini-2.5-pro"
+
+    def test_rebuild_retriage_repairs_headlines_and_tightens_cutoff_with_zero_api_calls(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from economist_curator.judging.client import AiHubMixClient
+        from economist_curator.models import ArticleStatus, ConfigSnapshot, IssueRecord, IssueStatus, Stage1Result
+        from economist_curator.pdf.parser import parse_issue
+        from economist_curator.storage.store import IssueStore
+
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = self._build_synthetic_inbox_pdf(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf"
+        )
+        parsed = parse_issue(pdf)
+
+        records = []
+        for idx, item in enumerate(parsed.articles):
+            rec = item.record.model_copy(deep=True)
+            if rec.headline == "Surveying the surveys":
+                rec.stage1 = Stage1Result(
+                    confirmed_headline="Agua Bonita",
+                    article_type="data_analysis",
+                    preliminary_score=8.2,
+                    pass_to_stage2=True,
+                    triage_reason="高分。",
+                )
+                rec.status = ArticleStatus.SCREENED_IN
+            elif rec.headline == "Billion-dollar baby":
+                rec.standfirst = "Fake standfirst subtitle"
+                rec.stage1 = Stage1Result(
+                    confirmed_headline="Fake standfirst subtitle",
+                    article_type="investigation",
+                    preliminary_score=8.1,
+                    pass_to_stage2=True,
+                    triage_reason="高分。",
+                )
+                rec.status = ArticleStatus.SCREENED_IN
+            else:
+                rec.stage1 = Stage1Result(
+                    confirmed_headline=rec.headline,
+                    article_type="analysis",
+                    preliminary_score=7.8 if idx % 2 == 0 else 7.0,
+                    pass_to_stage2=(idx % 2 == 0),
+                    triage_reason="边缘。",
+                )
+                rec.status = (
+                    ArticleStatus.SCREENED_IN if idx % 2 == 0 else ArticleStatus.SCREENED_OUT
+                )
+            records.append(rec)
+
+        store = IssueStore(out_dir)
+        store.save_issue(
+            IssueRecord(
+                issue_date=parsed.issue_date,
+                source_filename=parsed.source_filename,
+                source_sha256=parsed.source_sha256,
+                page_count=parsed.page_count,
+                status=IssueStatus.IN_PROGRESS,
+                config_snapshot=ConfigSnapshot(
+                    provider="aihubmix",
+                    stage1_model="gpt-6-luna",
+                    stage2_model="claude-sonnet-5-6",
+                    stage1_cutoff=7.5,
+                    threshold=9.0,
+                ),
+                articles=records,
+            )
+        )
+
+        cfg_file = tmp_path / "config.toml"
+        cfg_file.write_text("", encoding="utf-8")
+
+        code = cli.main(
+            [
+                "rebuild",
+                "--retriage",
+                "--stage1-cutoff",
+                "8.0",
+                "--inbox",
+                str(inbox),
+                "--output",
+                str(out_dir),
+                "--config",
+                str(cfg_file),
+            ]
+        )
+        assert code == 0
+        out = capsys.readouterr().out
+        assert "retriage" in out.lower() or "candidates" in out.lower()
+
+        reloaded = store.load_issue("2026-11-14")
+        assert reloaded is not None
+        screened_in = [a for a in reloaded.articles if a.status == ArticleStatus.SCREENED_IN]
+        assert {a.headline for a in screened_in} == {"Surveying the surveys", "Billion-dollar baby"}
+        by_hl = {a.headline: a for a in reloaded.articles}
+        assert by_hl["Surveying the surveys"].stage1.confirmed_headline == "Surveying the surveys"
+        assert by_hl["Billion-dollar baby"].stage1.confirmed_headline == "Billion-dollar baby"
+
+        mock_sdk = self._make_mock_openrouter_sdk(
+            expected_stage1_model="gpt-6-luna",
+            expected_stage2_model="claude-sonnet-5-6",
+            use_top_level_reasoning=True,
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
+        monkeypatch.setenv("AIHUBMIX_API_KEY", "test-ahm-key")
+        monkeypatch.setattr(
+            cli,
+            "create_llm_client",
+            lambda cfg: AiHubMixClient(sdk_client=mock_sdk),
+        )
+        code_run = cli.main(
+            ["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code_run == 0
+        assert len(mock_sdk.stage1_calls) == 0
+        assert len(mock_sdk.stage2_calls) == 2
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
 
 
 

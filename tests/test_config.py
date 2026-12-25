@@ -37,7 +37,9 @@ class TestConfigSearchOrderAndDefaults:
         assert cfg.models.openrouter.stage1 == "openai/gpt-6-luna"
         assert cfg.models.openrouter.stage2 == "anthropic/claude-sonnet-5.6"
         assert cfg.models.stage2_reasoning_effort == "low"
-        assert cfg.judging.stage1_cutoff == 7.5
+        assert cfg.judging.stage1_cutoff == 8.0
+        assert cfg.judging.stage1_max_pass_rate == 0.35
+        assert cfg.judging.stage1_max_candidates is None
         assert cfg.judging.threshold == 9.0
         assert cfg.judging.concurrency == 3
         assert cfg.judging.temperature == 0.2
@@ -74,6 +76,8 @@ class TestConfigSearchOrderAndDefaults:
         assert cfg_default.models.aihubmix_base_url == "https://aihubmix.com/v1"
         assert cfg_default.models.openrouter_base_url == "https://openrouter.ai/api/v1"
         assert cfg_default.models.stage2_reasoning_effort == "low"
+        assert cfg_default.judging.stage1_cutoff == 8.0
+        assert cfg_default.judging.stage1_max_pass_rate == 0.35
         assert cfg_default.judging.stage2_image_dpi == 158
 
         # Switching API_PROVIDER=openrouter keeps existing OpenRouter URL & prefixed models
@@ -389,7 +393,14 @@ class TestOverridesAndSnapshot:
         assert snap.stage1_model == "custom-flash"
         assert snap.stage2_model == "custom-pro"
         assert snap.threshold == 8.5
-        assert snap.stage1_cutoff == 7.5
+        assert snap.stage1_cutoff == 8.0
+        assert snap.stage1_max_pass_rate == 0.35
+
+        custom_funnel = cfg.with_overrides(stage1_cutoff=8.5, stage1_max_pass_rate=0.0)
+        assert custom_funnel.judging.stage1_cutoff == 8.5
+        assert custom_funnel.judging.stage1_max_pass_rate == 0.0
+        with pytest.raises(ConfigError):
+            cfg.with_overrides(stage1_max_pass_rate=1.5)
 
         or_switched = cfg.with_overrides(provider="openrouter")
         assert or_switched.models.provider == "openrouter"

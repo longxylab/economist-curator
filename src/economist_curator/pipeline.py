@@ -127,10 +127,18 @@ class ProgressReporter:
         candidates: int,
         model: str,
         usage: TokenUsage,
+        capped_out: int = 0,
+        headlines_fixed: int = 0,
     ) -> None:
         pct = round((candidates / total) * 100) if total else 0
+        notes: list[str] = []
+        if capped_out > 0:
+            notes.append(f"{capped_out} capped")
+        if headlines_fixed > 0:
+            notes.append(f"{headlines_fixed} headline(s) fixed")
+        note_suffix = f" [{', '.join(notes)}]" if notes else ""
         self.info(
-            f"Stage 1 ({model}): {done}/{total} done -> {candidates} candidates ({pct}%) | "
+            f"Stage 1 ({model}): {done}/{total} done -> {candidates} candidates ({pct}%){note_suffix} | "
             f"tokens: {usage.stage1_input_tokens:,} in / {usage.stage1_output_tokens:,} out"
         )
 
@@ -550,7 +558,12 @@ def run_pipeline(
                 rep.error(f"Error checkpointing {issue.issue_date}: {exc}")
                 continue
 
-            # Stage 1B: Bounded concurrent high-recall text screening
+            # Stage 1B: Bounded concurrent text screening
+            valid_headlines_by_article = {
+                item.record.article_id: list(item.page_display_headlines)
+                for item in parsed.articles
+                if item.page_display_headlines
+            }
             pending_stage1 = articles_needing_stage1(
                 issue,
                 stage1_cutoff=config.judging.stage1_cutoff,
@@ -598,7 +611,11 @@ def run_pipeline(
                         f"  Stage 1 error [{article.article_id} {article.headline}]: {exc}"
                     )
                 elif s1_res is not None:
-                    article.apply_stage1(s1_res.parsed, cutoff=config.judging.stage1_cutoff)  # type: ignore[attr-defined]
+                    article.apply_stage1(
+                        s1_res.parsed,  # type: ignore[attr-defined]
+                        cutoff=config.judging.stage1_cutoff,
+                        valid_page_headlines=valid_headlines_by_article.get(article.article_id),
+                    )
                     issue.usage.stage1_input_tokens += s1_res.input_tokens  # type: ignore[attr-defined]
                     issue.usage.stage1_output_tokens += s1_res.output_tokens  # type: ignore[attr-defined]
                     run_usage.stage1_input_tokens += s1_res.input_tokens  # type: ignore[attr-defined]
@@ -644,19 +661,31 @@ def run_pipeline(
                 concurrency=concurrency,
             )
 
-            s1_done = sum(1 for a in issue.articles if a.stage1 is not None)
-            s1_candidates = sum(
-                1
-                for a in issue.articles
-                if a.stage1 is not None
-                and a.stage1.should_advance(cutoff=config.judging.stage1_cutoff)
+            # Enforce score cutoff, per-issue Stage 1 safety guardrail, and headline verification
+            retriage_summary = issue.retriage_stage1(
+                cutoff=config.judging.stage1_cutoff,
+                max_pass_rate=config.judging.stage1_max_pass_rate,
+                max_candidates=config.judging.stage1_max_candidates,
+                valid_headlines_by_article=valid_headlines_by_article,
+                fix_headlines=True,
             )
+            try:
+                store.checkpoint_issue(issue)
+            except StoreError as ckpt_exc:
+                rep.error(
+                    f"Warning: Failed to checkpoint {issue.issue_date} after Stage 1 retriage: {ckpt_exc}"
+                )
+
+            s1_done = sum(1 for a in issue.articles if a.stage1 is not None)
+            s1_candidates = retriage_summary.already_judged + retriage_summary.after_candidates
             rep.stage1_summary(
                 done=s1_done,
                 total=len(issue.articles),
                 candidates=s1_candidates,
                 model=config.models.stage1,
                 usage=issue.usage,
+                capped_out=retriage_summary.capped_out,
+                headlines_fixed=retriage_summary.headlines_fixed,
             )
 
             if stage1_only:

@@ -18,13 +18,19 @@ class TestPromptLoader:
     def test_loads_bundled_stage1_prompt_with_high_recall_guidance(self) -> None:
         prompt = load_stage1_prompt()
         assert len(prompt) > 200
-        # Must cover the four dimensions / high-recall categories from SPEC 5.3
+        # Must cover the four dimensions / categories
         assert "信息增量" in prompt
         assert "证据与论证" in prompt
         assert "长期价值" in prompt
         assert "阅读回报" in prompt
         assert "Culture" in prompt or "Obituary" in prompt
         assert "Science & technology" in prompt or "Finance & economics" in prompt
+        # Must include anti-inflation calibration, 0.5-step guidance, key_gaps, and headline rules
+        assert "0.5" in prompt
+        assert "8.0" in prompt
+        assert "key_gaps" in prompt
+        assert "Standfirst" in prompt or "副标题" in prompt
+        assert "地名" in prompt or "电头" in prompt
 
     def test_loads_bundled_stage2_prompt_with_rubric_gates_and_calibration(self) -> None:
         prompt = load_stage2_prompt()

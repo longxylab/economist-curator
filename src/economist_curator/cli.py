@@ -35,7 +35,7 @@ from economist_curator.pdf.exporter import (
     export_article_pdf,
     prune_unselected_pdfs,
 )
-from economist_curator.pdf.parser import ParsedIssue, parse_issue
+from economist_curator.pdf.parser import ParsedIssue, _extract_page_anchors, parse_issue
 from economist_curator.pipeline import EXIT_INTERRUPTED, run_pipeline
 from economist_curator.storage.html_render import write_index_html
 from economist_curator.storage.store import IssueStore, StoreError
@@ -134,6 +134,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Override Stage 2 multimodal judge model ID.",
     )
+    run_parser.add_argument(
+        "--stage1-cutoff",
+        type=float,
+        default=None,
+        help="Override Stage 1 preliminary_score cutoff (default from config: 8.0).",
+    )
+    run_parser.add_argument(
+        "--stage1-max-pass-rate",
+        type=float,
+        default=None,
+        help="Override per-issue Stage 1 max pass rate guardrail (0.0 disables cap; default: 0.35).",
+    )
 
     # rebuild
     rebuild_parser = subparsers.add_parser(
@@ -158,6 +170,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--prune-unselected",
         action="store_true",
         help="Remove previously exported PDFs for articles no longer selected.",
+    )
+    rebuild_parser.add_argument(
+        "--retriage",
+        action="store_true",
+        help="Offline Stage 1 retriage (re-apply stage1_cutoff & max-pass-rate cap and repair corrupted headlines with 0 API calls).",
+    )
+    rebuild_parser.add_argument(
+        "--stage1-cutoff",
+        type=float,
+        default=None,
+        help="Stage 1 preliminary_score cutoff for --retriage (default from config: 8.0).",
+    )
+    rebuild_parser.add_argument(
+        "--stage1-max-pass-rate",
+        type=float,
+        default=None,
+        help="Per-issue Stage 1 max pass rate cap for --retriage (0.0 disables cap; default: 0.35).",
+    )
+    rebuild_parser.add_argument(
+        "--fix-headlines",
+        action="store_true",
+        help="Repair corrupted Stage 1 confirmed_headline values without changing candidate cutoffs.",
     )
 
     # inspect <TARGET>
@@ -217,6 +251,8 @@ def resolve_runtime_config(args: argparse.Namespace) -> AppConfig:
         stage2_model=getattr(args, "stage2_model", None),
         concurrency=getattr(args, "concurrency", None),
         threshold=getattr(args, "threshold", None),
+        stage1_cutoff=getattr(args, "stage1_cutoff", None),
+        stage1_max_pass_rate=getattr(args, "stage1_max_pass_rate", None),
     )
 
 
@@ -444,14 +480,83 @@ def _find_source_pdf_for_issue(
     return None, inbox_cache
 
 
+def _collect_valid_page_headlines_for_issue(
+    issue: IssueRecord,
+    source_pdf: Path | None,
+) -> dict[str, list[str]]:
+    """Extract PDF display headline anchors for each article's starting page (0 API calls)."""
+    if source_pdf is None or not source_pdf.is_file():
+        return {}
+    try:
+        doc = pymupdf.open(source_pdf)
+    except (pymupdf.FileDataError, RuntimeError, OSError):
+        return {}
+    try:
+        total_pages = len(doc)
+        page_anchor_cache: dict[tuple[int, str], list[str]] = {}
+        valid_by_article: dict[str, list[str]] = {}
+        for article in issue.articles:
+            pno = article.pdf_page_start
+            if pno < 1 or pno > total_pages:
+                continue
+            key = (pno, article.section)
+            cached = page_anchor_cache.get(key)
+            if cached is None:
+                anchors = _extract_page_anchors(doc[pno - 1], section=article.section)
+                cached = [a.headline for a in anchors if a.headline]
+                page_anchor_cache[key] = cached
+            if cached:
+                valid_by_article[article.article_id] = cached
+        return valid_by_article
+    finally:
+        doc.close()
+
+
 def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
-    """Handler for `economist-curator rebuild` (zero Gemini API calls)."""
+    """Handler for `economist-curator rebuild` (zero LLM API calls)."""
     store = IssueStore(config.paths.output_dir)
     try:
         issues = store.load_all_issues()
     except StoreError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+    inbox_cache: dict[str, list[DiscoveredIssue]] | None = None
+    do_retriage = bool(getattr(args, "retriage", False))
+    do_fix_headlines = bool(getattr(args, "fix_headlines", False))
+
+    retriage_before = 0
+    retriage_after = 0
+    retriage_capped = 0
+    retriage_headlines_fixed = 0
+
+    if do_retriage or do_fix_headlines:
+        for issue in issues:
+            source_pdf, inbox_cache = _find_source_pdf_for_issue(
+                issue,
+                config.paths.inbox_dir,
+                inbox_cache,
+            )
+            valid_headlines = _collect_valid_page_headlines_for_issue(issue, source_pdf)
+            if do_retriage:
+                summary = issue.retriage_stage1(
+                    cutoff=config.judging.stage1_cutoff,
+                    max_pass_rate=config.judging.stage1_max_pass_rate,
+                    max_candidates=config.judging.stage1_max_candidates,
+                    valid_headlines_by_article=valid_headlines,
+                    fix_headlines=True,
+                )
+                retriage_before += summary.before_candidates
+                retriage_after += summary.after_candidates
+                retriage_capped += summary.capped_out
+                retriage_headlines_fixed += summary.headlines_fixed
+            else:
+                for article in issue.articles:
+                    if article.stage1 is not None and article.stage2 is None:
+                        if article.sanitize_stage1_headline(
+                            valid_page_headlines=valid_headlines.get(article.article_id)
+                        ):
+                            retriage_headlines_fixed += 1
 
     threshold = config.judging.threshold
     for issue in issues:
@@ -465,7 +570,6 @@ def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
 
     ownership = build_exported_pdf_ownership(issues)
     exported_count = 0
-    inbox_cache: dict[str, list[DiscoveredIssue]] | None = None
 
     for issue in issues:
         missing_exports = [
@@ -533,6 +637,24 @@ def cmd_rebuild(args: argparse.Namespace, config: AppConfig) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
+    if do_retriage:
+        cap_str = (
+            f", max_pass_rate={config.judging.stage1_max_pass_rate:.2f}"
+            if config.judging.stage1_max_pass_rate > 0
+            else ", cap=off"
+        )
+        print(
+            f"Retriaged Stage 1 across {len(issues)} issue(s) "
+            f"(cutoff >= {config.judging.stage1_cutoff:.1f}{cap_str}): "
+            f"{retriage_before} -> {retriage_after} pending candidate(s), "
+            f"{retriage_capped} capped, {retriage_headlines_fixed} headline(s) fixed."
+        )
+    elif do_fix_headlines:
+        print(
+            f"Headline repair across {len(issues)} issue(s): "
+            f"{retriage_headlines_fixed} Stage 1 headline(s) fixed."
+        )
+
     print(
         f"Rebuilt catalog from {len(issues)} issue(s) (threshold >= {threshold:.1f}): "
         f"{len(catalog.selected_articles)} selected, {exported_count} exported, "
@@ -574,6 +696,7 @@ def _print_saved_issue_inspection(
     show_all: bool = False,
 ) -> None:
     judged_count = sum(1 for a in issue.articles if a.status == ArticleStatus.JUDGED)
+    screened_in_count = sum(1 for a in issue.articles if a.status == ArticleStatus.SCREENED_IN)
     selected_count = sum(1 for a in issue.articles if a.selected)
     screened_out_count = sum(1 for a in issue.articles if a.status == ArticleStatus.SCREENED_OUT)
     failed_count = sum(1 for a in issue.articles if a.status == ArticleStatus.FAILED)
@@ -585,6 +708,7 @@ def _print_saved_issue_inspection(
     )
     print(
         f"Articles: {len(issue.articles)} total | {judged_count} judged | "
+        f"{screened_in_count} screened_in | "
         f"{selected_count} selected (>= {threshold:.1f}) | "
         f"{screened_out_count} screened_out | {failed_count} failed"
     )
@@ -621,6 +745,7 @@ def _print_saved_issue_inspection(
         key=lambda a: (
             status_rank.get(a.status, 9),
             -(a.stage2.total_score if a.stage2 is not None else -1.0),
+            -(a.stage1.preliminary_score if a.stage1 is not None else -1.0),
             a.printed_page_start,
             a.article_id,
         )

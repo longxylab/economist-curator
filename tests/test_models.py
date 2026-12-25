@@ -15,7 +15,9 @@ from economist_curator.models import (
     ConfigSnapshot,
     IssueRecord,
     IssueStatus,
+    RetriageSummary,
     RubricScores,
+    Stage1LLMOutput,
     Stage1Result,
     Stage2LLMOutput,
     Stage2Result,
@@ -160,36 +162,89 @@ class TestRubricScores:
 
 
 class TestStage1Result:
-    def test_valid_stage1_and_pass_through_logic(self) -> None:
-        s1_pass_by_flag = Stage1Result(
-            confirmed_headline="Surveying the surveys",
-            article_type="data_analysis",
-            preliminary_score=6.5,
+    def test_valid_stage1_and_score_driven_pass_through_logic(self) -> None:
+        # Pure score-driven gate: pass_to_stage2=True cannot bypass cutoff!
+        s1_inflated_flag = Stage1Result(
+            confirmed_headline="Borderline piece",
+            article_type="analysis",
+            preliminary_score=7.8,
             pass_to_stage2=True,
-            signals=["49-country dataset"],
-            triage_reason="数据扎实。",
+            signals=["some data"],
+            triage_reason="写得不错但未达 8.0 门槛。",
         )
-        assert s1_pass_by_flag.should_advance(cutoff=7.5) is True
+        assert s1_inflated_flag.should_advance(cutoff=8.0) is False
+        assert s1_inflated_flag.should_advance(cutoff=7.5) is True
 
+        # Meets cutoff -> advances monotonically even if pass_to_stage2 was false
         s1_pass_by_score = Stage1Result(
             confirmed_headline="Surveying the surveys",
             article_type="data_analysis",
-            preliminary_score=7.5,
+            preliminary_score=8.0,
             pass_to_stage2=False,
-            signals=[],
-            triage_reason="边界候选。",
+            signals=["49-country dataset"],
+            triage_reason="数据扎实。",
         )
-        assert s1_pass_by_score.should_advance(cutoff=7.5) is True
+        assert s1_pass_by_score.should_advance(cutoff=8.0) is True
+        assert s1_pass_by_score.should_advance() is True  # default cutoff is 8.0
 
-        s1_filtered = Stage1Result(
-            confirmed_headline="Routine brief",
-            article_type="news_roundup",
-            preliminary_score=7.0,
-            pass_to_stage2=False,
-            signals=[],
-            triage_reason="常规时事综述。",
+        # Backward compatibility: legacy Stage1Result without key_gaps & non-0.5 floats (e.g. 8.1)
+        legacy = Stage1Result.model_validate(
+            {
+                "confirmed_headline": "Not a done deal",
+                "article_type": "on_the_ground_analysis",
+                "preliminary_score": 8.1,
+                "pass_to_stage2": True,
+                "signals": ["fieldwork"],
+                "triage_reason": "实地调查。",
+            }
         )
-        assert s1_filtered.should_advance(cutoff=7.5) is False
+        assert legacy.key_gaps == ""
+        assert legacy.preliminary_score == 8.1
+        assert legacy.should_advance(cutoff=8.0) is True
+
+    def test_stage1_llm_output_orders_gaps_before_score_and_enforces_half_step(self) -> None:
+        llm_fields = list(Stage1LLMOutput.model_fields.keys())
+        assert llm_fields.index("signals") < llm_fields.index("preliminary_score")
+        assert llm_fields.index("key_gaps") < llm_fields.index("preliminary_score")
+        assert llm_fields.index("key_gaps") < llm_fields.index("pass_to_stage2")
+
+        valid = Stage1LLMOutput(
+            confirmed_headline="Surveying the surveys",
+            article_type="data_analysis",
+            signals=["49-country 469-election dataset"],
+            key_gaps="对发展中国家民调失效机制讨论篇幅有限。",
+            preliminary_score=8.5,
+            pass_to_stage2=True,
+            triage_reason="大规模跨国数据集拆解民调误差，具备冲上 9 分潜力。",
+        )
+        converted = valid.to_stage1_result()
+        assert isinstance(converted, Stage1Result)
+        assert converted.preliminary_score == 8.5
+        assert converted.key_gaps == valid.key_gaps
+
+        # Non-0.5 scores (like the 7.8 inflation cluster) are rejected on new LLM calls
+        with pytest.raises(ValidationError, match="0.5"):
+            Stage1LLMOutput(
+                confirmed_headline="Borderline",
+                article_type="analysis",
+                signals=["general facts"],
+                key_gaps="证据单薄。",
+                preliminary_score=7.8,
+                pass_to_stage2=True,
+                triage_reason="边缘。",
+            )
+
+        # Blank key_gaps is rejected on new LLM calls
+        with pytest.raises(ValidationError):
+            Stage1LLMOutput(
+                confirmed_headline="Borderline",
+                article_type="analysis",
+                signals=["general facts"],
+                key_gaps="   ",
+                preliminary_score=7.5,
+                pass_to_stage2=False,
+                triage_reason="边缘。",
+            )
 
     @pytest.mark.parametrize("bad_score", [-0.5, 10.5, float("nan"), float("inf"), True])
     def test_rejects_invalid_preliminary_score(self, bad_score: object) -> None:
@@ -545,3 +600,196 @@ class TestArticleAndIssueState:
         assert entry.year == 2026
         assert entry.total_score == 9.5
         assert entry.exported_pdf == "Surveying the surveys.pdf"
+
+    def test_headline_sanity_guard_blocks_standfirst_kicker_dateline_and_caption(self) -> None:
+        # Standfirst overwrite blocked even without page display list
+        art_sf = ArticleRecord(
+            article_id="2026-11-28_p022_01",
+            section="Asia",
+            toc_label="Laos: LDC graduate",
+            kicker="Asian economies",
+            headline="Degrees of development",
+            standfirst="Laos is no longer a least-developed country",
+            printed_page_start=22,
+            printed_page_end=23,
+            pdf_page_start=22,
+            pdf_page_end=23,
+            word_count=900,
+        )
+        art_sf.apply_stage1(
+            Stage1Result(
+                confirmed_headline="Laos is no longer a least-developed country",
+                article_type="data_analysis",
+                preliminary_score=7.7,
+                pass_to_stage2=True,
+                triage_reason="测试副标题拦截。",
+            ),
+            cutoff=8.0,
+        )
+        assert art_sf.stage1 is not None
+        assert art_sf.stage1.confirmed_headline == "Degrees of development"
+        assert art_sf.display_headline == "Degrees of development"
+
+        # Dateline / photo-caption overwrite blocked when page display headlines are known
+        art_dl = ArticleRecord(
+            article_id="2026-11-28_p035_01",
+            section="The Americas",
+            toc_label="Colombia’s fragile peace",
+            kicker="Colombia",
+            headline="Not a done deal",
+            standfirst="Ten years after an accord with the FARC, violence is rising again",
+            printed_page_start=35,
+            printed_page_end=36,
+            pdf_page_start=35,
+            pdf_page_end=36,
+            word_count=1200,
+        )
+        art_dl.apply_stage1(
+            Stage1Result(
+                confirmed_headline="Agua Bonita",
+                article_type="on_the_ground_analysis",
+                preliminary_score=8.1,
+                pass_to_stage2=True,
+                triage_reason="测试地名拦截。",
+            ),
+            cutoff=8.0,
+            valid_page_headlines=["Not a done deal"],
+        )
+        assert art_dl.stage1 is not None
+        assert art_dl.stage1.confirmed_headline == "Not a done deal"
+        assert art_dl.display_headline == "Not a done deal"
+
+        # Legitimate correction to another real display anchor on a shared page IS allowed
+        art_shared = ArticleRecord(
+            article_id="2026-11-28_p070_02",
+            section="Science & technology",
+            toc_label="Doomsday predictions",
+            headline="Baby bump",
+            printed_page_start=70,
+            printed_page_end=71,
+            pdf_page_start=70,
+            pdf_page_end=71,
+            word_count=1000,
+        )
+        art_shared.apply_stage1(
+            Stage1Result(
+                confirmed_headline="Apocalypse sometime",
+                article_type="science_explainer",
+                preliminary_score=8.0,
+                pass_to_stage2=True,
+                triage_reason="同页真标题纠正。",
+            ),
+            cutoff=8.0,
+            valid_page_headlines=["Baby bump", "Apocalypse sometime"],
+        )
+        assert art_shared.stage1 is not None
+        assert art_shared.stage1.confirmed_headline == "Apocalypse sometime"
+
+    def test_issue_retriage_stage1_applies_cutoff_cap_headline_repair_and_preserves_judged(
+        self,
+    ) -> None:
+        snap = ConfigSnapshot(
+            stage1_model="gpt-6-luna",
+            stage2_model="claude-sonnet-5-6",
+            stage1_cutoff=7.5,
+            threshold=9.0,
+        )
+        articles = []
+        judged_art = ArticleRecord(
+            article_id="2026-11-28_p010_01",
+            section="Briefing",
+            toc_label="Already judged",
+            headline="Already judged",
+            printed_page_start=10,
+            printed_page_end=12,
+            pdf_page_start=10,
+            pdf_page_end=12,
+            word_count=2500,
+            status=ArticleStatus.JUDGED,
+            stage1=Stage1Result(
+                confirmed_headline="Already judged",
+                article_type="science_explainer",
+                preliminary_score=8.5,
+                pass_to_stage2=True,
+                triage_reason="已终审。",
+            ),
+            stage2=_make_stage2(scores=_make_scores(3.0, 3.0, 2.0, 1.5)),
+            selected=True,
+        )
+        articles.append(judged_art)
+
+        specs = [
+            ("2026-11-28_p020_01", "Top One", None, "Top One", 8.4, 2000),
+            ("2026-11-28_p025_01", "Not a done deal", "FARC peace", "Agua Bonita", 8.2, 1800),
+            ("2026-11-28_p030_01", "Strong Three", None, "Strong Three", 8.1, 1500),
+            ("2026-11-28_p035_01", "Good Four", None, "Good Four", 8.0, 1400),
+            ("2026-11-28_p040_01", "Good Five", "Sub five", "Sub five", 8.0, 900),
+            ("2026-11-28_p045_01", "Cluster A", None, "Cluster A", 7.8, 1200),
+            ("2026-11-28_p050_01", "Cluster B", None, "Cluster B", 7.8, 1100),
+            ("2026-11-28_p055_01", "Cluster C", None, "Cluster C", 7.8, 1000),
+            ("2026-11-28_p060_01", "Cluster D", None, "Cluster D", 7.7, 950),
+        ]
+        for idx, (aid, hl, sf, ch, score, wc) in enumerate(specs, start=20):
+            articles.append(
+                ArticleRecord(
+                    article_id=aid,
+                    section="International",
+                    toc_label=hl,
+                    headline=hl,
+                    standfirst=sf,
+                    printed_page_start=idx,
+                    printed_page_end=idx,
+                    pdf_page_start=idx,
+                    pdf_page_end=idx,
+                    word_count=wc,
+                    status=ArticleStatus.SCREENED_IN,
+                    stage1=Stage1Result(
+                        confirmed_headline=ch,
+                        article_type="analysis",
+                        preliminary_score=score,
+                        pass_to_stage2=True,
+                        triage_reason="旧初筛结果。",
+                    ),
+                )
+            )
+
+        issue = IssueRecord(
+            issue_date="2026-11-28",
+            source_filename="The_Economist_Asia_Edition_-_28_November_2026.pdf",
+            source_sha256="a" * 64,
+            page_count=80,
+            status=IssueStatus.IN_PROGRESS,
+            config_snapshot=snap,
+            articles=articles,
+        )
+
+        # 10 articles * 0.35 -> ceil(3.5) = 4 total Stage 2 slots (1 judged + 3 unjudged!)
+        summary = issue.retriage_stage1(
+            cutoff=8.0,
+            max_pass_rate=0.35,
+            valid_headlines_by_article={"2026-11-28_p025_01": ["Not a done deal"]},
+            fix_headlines=True,
+        )
+        assert isinstance(summary, RetriageSummary)
+        assert summary.before_candidates == 9
+        assert summary.after_candidates == 3
+        assert summary.capped_out == 2
+        assert summary.headlines_fixed == 2
+
+        by_id = {a.article_id: a for a in issue.articles}
+        assert by_id["2026-11-28_p010_01"].status == ArticleStatus.JUDGED
+        assert by_id["2026-11-28_p010_01"].selected is True
+        assert by_id["2026-11-28_p020_01"].status == ArticleStatus.SCREENED_IN
+        assert by_id["2026-11-28_p025_01"].status == ArticleStatus.SCREENED_IN
+        assert by_id["2026-11-28_p025_01"].stage1.confirmed_headline == "Not a done deal"
+        assert by_id["2026-11-28_p030_01"].status == ArticleStatus.SCREENED_IN
+        assert by_id["2026-11-28_p035_01"].status == ArticleStatus.SCREENED_OUT
+        assert by_id["2026-11-28_p040_01"].status == ArticleStatus.SCREENED_OUT
+        assert by_id["2026-11-28_p040_01"].stage1.confirmed_headline == "Good Five"
+        assert by_id["2026-11-28_p045_01"].status == ArticleStatus.SCREENED_OUT
+        assert issue.config_snapshot.stage1_cutoff == 8.0
+        assert issue.config_snapshot.stage1_max_pass_rate == 0.35
+
+        summary_nocap = issue.retriage_stage1(cutoff=8.0, max_pass_rate=0.0, fix_headlines=False)
+        assert summary_nocap.after_candidates == 5
+        assert summary_nocap.capped_out == 0

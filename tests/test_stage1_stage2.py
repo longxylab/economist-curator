@@ -107,9 +107,10 @@ class TestStage1Screening:
                 _FakeResponse(
                     '{"confirmed_headline": "Surveying the surveys", '
                     '"article_type": "data_analysis", '
+                    '"signals": ["49-country dataset"], '
+                    '"key_gaps": "对发展中国家民调偏差机制着墨有限。", '
                     '"preliminary_score": 8.5, '
                     '"pass_to_stage2": true, '
-                    '"signals": ["49-country dataset"], '
                     '"triage_reason": "跨国选举数据集分析。"}',
                     prompt=600,
                     output=80,
@@ -134,13 +135,15 @@ class TestStage1Screening:
             shared_page=True,
         )
         assert isinstance(res.parsed, Stage1Result)
-        assert res.parsed.should_advance(cutoff=7.5) is True
+        assert res.parsed.should_advance(cutoff=8.0) is True
+        assert res.parsed.key_gaps == "对发展中国家民调偏差机制着墨有限。"
         assert res.input_tokens == 600
         assert res.output_tokens == 80
 
         assert len(sdk.calls) == 1
         call = sdk.calls[0]
         assert call["model"] == "gemini-2.5-flash"
+        assert call["config"].response_schema.__name__ == "Stage1LLMOutput"
         # Stage 1 MUST be text-only (no inline PDF or image bytes)
         contents = call["contents"]
         if isinstance(contents, list):
@@ -441,9 +444,10 @@ class TestOpenRouterStage1AndStage2:
             [
                 '{"confirmed_headline": "Surveying the surveys", '
                 '"article_type": "data_analysis", '
+                '"signals": ["49-country dataset"], '
+                '"key_gaps": "对发展中国家覆盖略少。", '
                 '"preliminary_score": 8.5, '
                 '"pass_to_stage2": true, '
-                '"signals": ["49-country dataset"], '
                 '"triage_reason": "跨国选举数据集分析。"}'
             ]
         )
@@ -458,7 +462,8 @@ class TestOpenRouterStage1AndStage2:
             config=cfg,
         )
         assert isinstance(res.parsed, Stage1Result)
-        assert res.parsed.should_advance(cutoff=7.5) is True
+        assert res.parsed.should_advance(cutoff=8.0) is True
+        assert sdk.calls[0]["response_format"]["json_schema"]["name"] == "Stage1LLMOutput"
 
         call = sdk.calls[0]
         assert call["model"] == "openai/gpt-6-luna"
@@ -587,9 +592,10 @@ class TestAiHubMixStage1AndStage2:
             [
                 '{"confirmed_headline": "Surveying the surveys", '
                 '"article_type": "data_analysis", '
+                '"signals": ["49-country dataset"], '
+                '"key_gaps": "发展中国家覆盖略少。", '
                 '"preliminary_score": 8.5, '
                 '"pass_to_stage2": true, '
-                '"signals": ["49-country dataset"], '
                 '"triage_reason": "跨国选举数据集分析。"}'
             ]
         )
@@ -604,7 +610,8 @@ class TestAiHubMixStage1AndStage2:
             config=cfg,
         )
         assert isinstance(res.parsed, Stage1Result)
-        assert res.parsed.should_advance(cutoff=7.5) is True
+        assert res.parsed.should_advance(cutoff=8.0) is True
+        assert sdk.calls[0]["response_format"]["json_schema"]["name"] == "Stage1LLMOutput"
 
         call = sdk.calls[0]
         assert call["model"] == "gpt-6-luna"

@@ -119,10 +119,12 @@ def build_stage2_text_prompt(
         f"target_headline: {article.display_headline}",
         f"toc_label: {article.toc_label}",
     ]
+    if article.headline != article.display_headline:
+        meta_lines.append(f"extracted_headline: {article.headline}")
     if article.kicker:
         meta_lines.append(f"kicker: {article.kicker}")
     if article.standfirst:
-        meta_lines.append(f"standfirst: {article.standfirst}")
+        meta_lines.append(f"standfirst (subtitle — NOT headline): {article.standfirst}")
     meta_lines.extend(
         [
             f"printed_pages: {article.printed_pages_display}",

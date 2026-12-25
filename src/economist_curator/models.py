@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import StrEnum
@@ -12,6 +14,19 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_QUOTE_NORMALIZE_TABLE = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u00a0": " ",
+    }
+)
+
+
+def _normalize_title_for_compare(text: str) -> str:
+    return " ".join(text.translate(_QUOTE_NORMALIZE_TABLE).strip().lower().split())
 
 
 def _reject_bool(value: Any) -> Any:
@@ -98,14 +113,59 @@ class RubricScores(BaseModel):
         return 0.0 if total == 0.0 else total
 
 
+class Stage1LLMOutput(BaseModel):
+    """Structured schema returned directly by Stage 1 screening model.
+
+    Field order is deliberate: ``signals`` and ``key_gaps`` precede
+    ``preliminary_score`` and ``pass_to_stage2`` so the model articulates both
+    strengths and potential 9-point gaps before scoring, in strict 0.5 steps.
+    """
+
+    confirmed_headline: str
+    article_type: str
+    signals: list[str] = Field(default_factory=list)
+    key_gaps: str
+    preliminary_score: float
+    pass_to_stage2: bool
+    triage_reason: str
+
+    @field_validator("preliminary_score", mode="before")
+    @classmethod
+    def _no_bool_preliminary(cls, value: Any) -> Any:
+        return _reject_bool(value)
+
+    @field_validator("preliminary_score")
+    @classmethod
+    def _validate_half_step_preliminary(cls, value: float) -> float:
+        return _validate_half_step(value, max_value=10.0)
+
+    @field_validator("confirmed_headline", "article_type", "key_gaps", "triage_reason")
+    @classmethod
+    def _validate_required_text(cls, value: str) -> str:
+        return _validate_non_empty_text(value)
+
+    def to_stage1_result(self) -> Stage1Result:
+        """Convert LLM output to persisted Stage1Result."""
+        return Stage1Result(
+            confirmed_headline=self.confirmed_headline,
+            article_type=self.article_type,
+            preliminary_score=self.preliminary_score,
+            pass_to_stage2=self.pass_to_stage2,
+            signals=list(self.signals),
+            key_gaps=self.key_gaps,
+            triage_reason=self.triage_reason,
+        )
+
+
 class Stage1Result(BaseModel):
-    """Structured output of Stage 1 high-recall text screening."""
+    """Persisted output of Stage 1 text screening (backward-compatible with legacy JSON)."""
 
     confirmed_headline: str
     article_type: str
     preliminary_score: float
     pass_to_stage2: bool
     signals: list[str] = Field(default_factory=list)
+    key_gaps: str = ""
     triage_reason: str
 
     @field_validator("preliminary_score", mode="before")
@@ -128,9 +188,14 @@ class Stage1Result(BaseModel):
     def _validate_required_text(cls, value: str) -> str:
         return _validate_non_empty_text(value)
 
-    def should_advance(self, cutoff: float = 7.5) -> bool:
-        """High-recall pass-through rule from Stage 1 to Stage 2."""
-        return self.pass_to_stage2 or (self.preliminary_score >= cutoff)
+    @field_validator("key_gaps")
+    @classmethod
+    def _clean_optional_gaps(cls, value: str) -> str:
+        return value.strip()
+
+    def should_advance(self, cutoff: float = 8.0) -> bool:
+        """Score-driven pass-through rule from Stage 1 to Stage 2."""
+        return self.preliminary_score >= cutoff
 
 
 class Stage2LLMOutput(BaseModel):
@@ -284,12 +349,63 @@ class ArticleRecord(BaseModel):
             return list(self.pdf_pages)
         return list(range(self.pdf_page_start, self.pdf_page_end + 1))
 
+    def _is_corrupted_stage1_headline(
+        self,
+        candidate: str,
+        *,
+        valid_page_headlines: Sequence[str] | None = None,
+    ) -> bool:
+        """Return True when a text-only Stage 1 headline likely grabbed a subtitle, kicker, dateline, or caption."""
+        cand_norm = _normalize_title_for_compare(candidate)
+        hl_norm = _normalize_title_for_compare(self.headline)
+        if not hl_norm or cand_norm == hl_norm:
+            return False
+
+        if self.standfirst:
+            sf_norm = _normalize_title_for_compare(self.standfirst)
+            if sf_norm and cand_norm == sf_norm and hl_norm != sf_norm:
+                return True
+
+        if self.kicker:
+            kicker_norm = _normalize_title_for_compare(self.kicker)
+            if kicker_norm and cand_norm == kicker_norm and hl_norm != kicker_norm:
+                return True
+
+        if valid_page_headlines:
+            valid_norms = {
+                _normalize_title_for_compare(h)
+                for h in valid_page_headlines
+                if h and h.strip()
+            }
+            if hl_norm in valid_norms and cand_norm not in valid_norms:
+                return True
+
+        return False
+
+    def sanitize_stage1_headline(
+        self,
+        *,
+        valid_page_headlines: Sequence[str] | None = None,
+    ) -> bool:
+        """Deterministically revert corrupted Stage 1 confirmed_headline back to PDF display headline."""
+        if self.stage1 is None:
+            return False
+        if self._is_corrupted_stage1_headline(
+            self.stage1.confirmed_headline,
+            valid_page_headlines=valid_page_headlines,
+        ):
+            self.stage1.confirmed_headline = self.headline
+            return True
+        return False
+
     @property
     def display_headline(self) -> str:
-        """Best available headline across Stage 2, Stage 1, and initial extraction."""
+        """Best available headline across Stage 2, sanitized Stage 1, and initial extraction."""
         if self.stage2 is not None:
             return self.stage2.confirmed_headline
-        if self.stage1 is not None:
+        if self.stage1 is not None and not self._is_corrupted_stage1_headline(
+            self.stage1.confirmed_headline
+        ):
             return self.stage1.confirmed_headline
         return self.headline
 
@@ -300,11 +416,18 @@ class ArticleRecord(BaseModel):
             return str(self.printed_page_start)
         return f"{self.printed_page_start}-{self.printed_page_end}"
 
-    def apply_stage1(self, result: Stage1Result, cutoff: float = 7.5) -> None:
-        """Record Stage 1 output and advance article state machine."""
-        self.stage1 = result
+    def apply_stage1(
+        self,
+        result: Stage1Result,
+        cutoff: float = 8.0,
+        *,
+        valid_page_headlines: Sequence[str] | None = None,
+    ) -> None:
+        """Record Stage 1 output, sanitize headline if corrupted, and advance state machine."""
+        self.stage1 = result.model_copy(deep=True)
+        self.sanitize_stage1_headline(valid_page_headlines=valid_page_headlines)
         self.error = None
-        if result.should_advance(cutoff=cutoff):
+        if self.stage1.should_advance(cutoff=cutoff):
             self.status = ArticleStatus.SCREENED_IN
         else:
             self.status = ArticleStatus.SCREENED_OUT
@@ -329,7 +452,19 @@ class ConfigSnapshot(BaseModel):
     stage1_model: str
     stage2_model: str
     stage1_cutoff: float
+    stage1_max_pass_rate: float | None = None
     threshold: float
+
+
+@dataclass(frozen=True)
+class RetriageSummary:
+    """Summary of offline Stage 1 retriage & headline repair for one issue."""
+
+    before_candidates: int
+    after_candidates: int
+    capped_out: int
+    headlines_fixed: int
+    already_judged: int
 
 
 class TokenUsage(BaseModel):
@@ -393,6 +528,103 @@ class IssueRecord(BaseModel):
         """Return True if this issue is completed for the exact given source PDF hash."""
         return self.status == IssueStatus.COMPLETED and self.source_sha256 == sha256
 
+    def retriage_stage1(
+        self,
+        *,
+        cutoff: float = 8.0,
+        max_pass_rate: float = 0.35,
+        max_candidates: int | None = None,
+        valid_headlines_by_article: Mapping[str, Sequence[str]] | None = None,
+        fix_headlines: bool = True,
+    ) -> RetriageSummary:
+        """Deterministically re-evaluate Stage 1 advancement & repair corrupted headlines (0 API calls).
+
+        Never modifies articles that have already completed Stage 2 (``stage2 is not None``)
+        or articles that have not yet run Stage 1 (``stage1 is None``).
+        """
+        already_judged = sum(1 for a in self.articles if a.stage2 is not None)
+        before_candidates = sum(
+            1
+            for a in self.articles
+            if a.stage1 is not None
+            and a.stage2 is None
+            and (
+                a.status == ArticleStatus.SCREENED_IN
+                or (
+                    a.status == ArticleStatus.FAILED
+                    and a.stage1.should_advance(cutoff=self.config_snapshot.stage1_cutoff)
+                )
+            )
+        )
+
+        headlines_fixed = 0
+        eligible: list[ArticleRecord] = []
+        ineligible: list[ArticleRecord] = []
+
+        for article in self.articles:
+            if article.stage1 is None or article.stage2 is not None:
+                continue
+            if fix_headlines:
+                valid_hls = (
+                    valid_headlines_by_article.get(article.article_id)
+                    if valid_headlines_by_article is not None
+                    else None
+                )
+                if article.sanitize_stage1_headline(valid_page_headlines=valid_hls):
+                    headlines_fixed += 1
+
+            if article.stage1.should_advance(cutoff=cutoff):
+                eligible.append(article)
+            else:
+                ineligible.append(article)
+
+        # Compute optional issue-level Stage 1 safety cap
+        cap_limits: list[int] = []
+        total_articles = len(self.articles)
+        if max_pass_rate > 0.0 and total_articles > 0:
+            cap_limits.append(max(1, math.ceil(total_articles * max_pass_rate)))
+        if max_candidates is not None and max_candidates > 0:
+            cap_limits.append(max_candidates)
+
+        capped_out = 0
+        if cap_limits:
+            effective_total_cap = min(cap_limits)
+            remaining_slots = max(0, effective_total_cap - already_judged)
+            if len(eligible) > remaining_slots:
+                eligible.sort(
+                    key=lambda a: (
+                        -(a.stage1.preliminary_score if a.stage1 is not None else 0.0),
+                        -a.word_count,
+                        a.printed_page_start,
+                        a.article_id,
+                    )
+                )
+                demoted = eligible[remaining_slots:]
+                eligible = eligible[:remaining_slots]
+                ineligible.extend(demoted)
+                capped_out = len(demoted)
+
+        for article in eligible:
+            if article.status != ArticleStatus.FAILED:
+                article.status = ArticleStatus.SCREENED_IN
+                article.error = None
+
+        for article in ineligible:
+            article.status = ArticleStatus.SCREENED_OUT
+            article.error = None
+
+        self.config_snapshot.stage1_cutoff = cutoff
+        self.config_snapshot.stage1_max_pass_rate = max_pass_rate
+        self.update_status()
+
+        return RetriageSummary(
+            before_candidates=before_candidates,
+            after_candidates=len(eligible),
+            capped_out=capped_out,
+            headlines_fixed=headlines_fixed,
+            already_judged=already_judged,
+        )
+
 
 class CatalogIssueSummary(BaseModel):
     """Per-issue summary entry stored inside `data/catalog.json`."""
@@ -455,7 +687,13 @@ class Catalog(BaseModel):
                 1
                 for article in issue.articles
                 if article.status in {ArticleStatus.SCREENED_IN, ArticleStatus.JUDGED}
-                or (article.stage1 is not None and article.stage1.pass_to_stage2)
+                or (
+                    article.status == ArticleStatus.FAILED
+                    and article.stage1 is not None
+                    and article.stage1.should_advance(
+                        cutoff=issue.config_snapshot.stage1_cutoff
+                    )
+                )
             )
             judged_count = sum(
                 1 for article in issue.articles if article.status == ArticleStatus.JUDGED

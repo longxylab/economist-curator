@@ -199,7 +199,9 @@ class JudgingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    stage1_cutoff: float = Field(default=7.5, ge=0.0, le=10.0)
+    stage1_cutoff: float = Field(default=8.0, ge=0.0, le=10.0)
+    stage1_max_pass_rate: float = Field(default=0.35, ge=0.0, le=1.0)
+    stage1_max_candidates: int | None = Field(default=None, ge=1)
     threshold: float = Field(default=9.0, ge=0.0, le=10.0)
     concurrency: int = Field(default=3, ge=1)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
@@ -210,6 +212,8 @@ class JudgingConfig(BaseModel):
 
     @field_validator(
         "stage1_cutoff",
+        "stage1_max_pass_rate",
+        "stage1_max_candidates",
         "threshold",
         "concurrency",
         "temperature",
@@ -221,7 +225,13 @@ class JudgingConfig(BaseModel):
     def _no_bool_numbers(cls, value: Any) -> Any:
         return _reject_bool(value)
 
-    @field_validator("stage1_cutoff", "threshold", "temperature", "max_pdf_mb")
+    @field_validator(
+        "stage1_cutoff",
+        "stage1_max_pass_rate",
+        "threshold",
+        "temperature",
+        "max_pdf_mb",
+    )
     @classmethod
     def _must_be_finite(cls, value: float) -> float:
         if not math.isfinite(value):
@@ -302,6 +312,7 @@ class AppConfig(BaseModel):
             stage1_model=self.models.stage1,
             stage2_model=self.models.stage2,
             stage1_cutoff=self.judging.stage1_cutoff,
+            stage1_max_pass_rate=self.judging.stage1_max_pass_rate,
             threshold=self.judging.threshold,
         )
 
@@ -316,6 +327,8 @@ class AppConfig(BaseModel):
         concurrency: int | None = None,
         threshold: float | None = None,
         stage1_cutoff: float | None = None,
+        stage1_max_pass_rate: float | None = None,
+        stage1_max_candidates: int | None = None,
     ) -> AppConfig:
         """Return a new validated AppConfig with CLI flag overrides applied."""
         data = self.model_dump()
@@ -347,6 +360,10 @@ class AppConfig(BaseModel):
             data["judging"]["threshold"] = threshold
         if stage1_cutoff is not None:
             data["judging"]["stage1_cutoff"] = stage1_cutoff
+        if stage1_max_pass_rate is not None:
+            data["judging"]["stage1_max_pass_rate"] = stage1_max_pass_rate
+        if stage1_max_candidates is not None:
+            data["judging"]["stage1_max_candidates"] = stage1_max_candidates
 
         try:
             updated = AppConfig.model_validate(data)

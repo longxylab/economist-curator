@@ -200,22 +200,25 @@ src/economist_curator/
   - Issue date, section, TOC label, extracted headline/kicker, printed page range, word count, and extracted clean text.
   - Note: If the article starts on a shared page, explicitly instruct Stage 1 to focus only on the article matching `(section, toc_label, headline)`.
 - **Prompt Objective:** High-recall screening aligned with the 4 rubric dimensions. Explicitly warn the model **not** to discard deep investigative reporting, data-driven methodology analyses, *Science & technology* explainers, *Finance & economics* framework pieces, or deeply reported *Culture*/*Obituary* essays.
-- **Structured Output (`Stage1Result`):**
+- **Structured Output (`Stage1LLMOutput` → `Stage1Result`):**
+  Fields are ordered deliberately so `signals` and `key_gaps` (why the article might miss 9.0 in Stage 2) precede `preliminary_score` (strict `0.5`-point steps) and `pass_to_stage2`. Text-only Stage 1 headlines are deterministically guarded against replacing the PDF display-font `headline` with a `standfirst`, `kicker`, dateline, or caption.
   ```json
   {
     "confirmed_headline": "Surveying the surveys",
     "article_type": "data_analysis",
+    "signals": ["49-country 469-election dataset", "error decomposition framework"],
+    "key_gaps": "对发展中国家民调偏差机制讨论相对简略。",
     "preliminary_score": 8.5,
     "pass_to_stage2": true,
-    "signals": ["49-country 469-election dataset", "error decomposition framework"],
     "triage_reason": "基于大规模跨国选举数据集拆解民调误差来源，证据扎实且具有复用价值。"
   }
   ```
-- **Pass-Through Rule (High Recall):**
+- **Pass-Through Rule (Score-Driven + Safety Cap):**
   An article advances to Stage 2 if:
   ```python
-  pass_to_stage2 or (preliminary_score >= config.judging.stage1_cutoff)  # default: 7.5
+  preliminary_score >= config.judging.stage1_cutoff  # default: 8.0
   ```
+  After Stage 1 finishes for an issue, an optional per-issue safety guardrail (`config.judging.stage1_max_pass_rate`, default `0.35`; set `0.0` to disable) caps excess candidates by descending `(preliminary_score, word_count)` without ever padding issues whose natural pass rate is below the cap.
 
 ### 5.4 Stage 2 — Strict Multimodal Rubric Judge (AiHubMix `claude-sonnet-5-6` / OpenRouter `anthropic/claude-sonnet-5.6`)
 - **Active Providers & Models (switchable via `API_PROVIDER` in `.env`):**
@@ -413,7 +416,8 @@ stage1 = "openai/gpt-6-luna"
 stage2 = "anthropic/claude-sonnet-5.6"
 
 [judging]
-stage1_cutoff = 7.5
+stage1_cutoff = 8.0
+stage1_max_pass_rate = 0.35
 threshold = 9.0
 concurrency = 3
 temperature = 0.2
@@ -443,8 +447,8 @@ exclude = [
 
 | Command | Purpose | Key Flags |
 | --- | --- | --- |
-| `economist-curator run [TARGET]` | Scan `TARGET` (single PDF or inbox folder; defaults to `paths.inbox_dir`), skip completed issues, run Stage 1 → Stage 2 → export PDFs → update JSON & `index.html`. | `--output`, `--config`, `--provider`, `--force`, `--dry-run`, `--stage1-only`, `--concurrency`, `--stage1-model`, `--stage2-model` |
-| `economist-curator rebuild` | Re-evaluate selection from saved JSON (`data/issues/*.json`), re-export PDFs if needed, and regenerate `catalog.json` & `index.html` with **0 LLM API calls**. | `--output`, `--inbox`, `--threshold`, `--prune-unselected` |
+| `economist-curator run [TARGET]` | Scan `TARGET` (single PDF or inbox folder; defaults to `paths.inbox_dir`), skip completed issues, run Stage 1 → Stage 2 → export PDFs → update JSON & `index.html`. | `--output`, `--config`, `--provider`, `--force`, `--dry-run`, `--stage1-only`, `--concurrency`, `--stage1-model`, `--stage2-model`, `--stage1-cutoff`, `--stage1-max-pass-rate` |
+| `economist-curator rebuild` | Re-evaluate selection from saved JSON (`data/issues/*.json`), optionally offline Stage 1 retriage & headline repair (`--retriage`), re-export PDFs if needed, and regenerate `catalog.json` & `index.html` with **0 LLM API calls**. | `--output`, `--inbox`, `--threshold`, `--prune-unselected`, `--retriage`, `--stage1-cutoff`, `--stage1-max-pass-rate`, `--fix-headlines` |
 | `economist-curator inspect <TARGET>` | For a PDF: print detected Contents, editorial/ad page map, and sliced articles (no API calls). For an issue date (e.g. `2026-11-14`): print score table including near-misses (`8.0–8.5`) and failures. | `--min-score`, `--all` |
 | `economist-curator status` | Print table of all inbox PDFs vs. state (`completed`, `in_progress`, `unprocessed`), selected counts, and cumulative token usage. | `--inbox`, `--output` |
 

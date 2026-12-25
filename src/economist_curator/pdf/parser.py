@@ -136,6 +136,7 @@ class ExtractedArticle(BaseModel):
     record: ArticleRecord
     body_text: str = ""
     shared_start_page: bool = False
+    page_display_headlines: list[str] = Field(default_factory=list)
 
 
 class ParsedIssue(BaseModel):
@@ -207,6 +208,11 @@ class _ArticleAnchor:
     standfirst: str | None
     x0: float
     y0: float
+    start_y0: float | None = None
+
+    @property
+    def effective_start_y0(self) -> float:
+        return self.start_y0 if self.start_y0 is not None else self.y0
 
 
 def clean_text(text: str) -> str:
@@ -769,6 +775,7 @@ def _extract_page_anchors(
                         standfirst=standfirst,
                         x0=min(ln.x0, headline_parts[0].x0),
                         y0=ln.y0,
+                        start_y0=ln.y0,
                     )
                 )
 
@@ -797,7 +804,9 @@ def _extract_page_anchors(
         if not headline_text:
             continue
 
-        kicker = _find_kicker(body_lines, group[0])
+        kicker_line = _find_kicker_line(body_lines, group[0])
+        kicker = kicker_line.text.strip() if kicker_line is not None else None
+        start_y0 = kicker_line.y0 if kicker_line is not None else group[0].y0
         standfirst = _find_standfirst(body_lines, group[-1])
         anchors.append(
             _ArticleAnchor(
@@ -806,6 +815,7 @@ def _extract_page_anchors(
                 standfirst=standfirst,
                 x0=min(g.x0 for g in group),
                 y0=group[0].y0,
+                start_y0=start_y0,
             )
         )
 
@@ -813,7 +823,7 @@ def _extract_page_anchors(
     return anchors
 
 
-def _find_kicker(lines: Sequence[_LineInfo], headline_first: _LineInfo) -> str | None:
+def _find_kicker_line(lines: Sequence[_LineInfo], headline_first: _LineInfo) -> _LineInfo | None:
     best: _LineInfo | None = None
     best_dist = 999.0
     for ln in lines:
@@ -826,6 +836,11 @@ def _find_kicker(lines: Sequence[_LineInfo], headline_first: _LineInfo) -> str |
                 if dy < best_dist:
                     best = ln
                     best_dist = dy
+    return best
+
+
+def _find_kicker(lines: Sequence[_LineInfo], headline_first: _LineInfo) -> str | None:
+    best = _find_kicker_line(lines, headline_first)
     return best.text.strip() if best is not None else None
 
 
@@ -976,110 +991,382 @@ def _deduplicate_small_graphic_lines(lines: Sequence[_LineInfo]) -> list[_LineIn
     return normal_lines + kept_small
 
 
+def _detect_column_starts(
+    kept_lines: Sequence[_LineInfo],
+    *,
+    page_w: float,
+) -> list[float]:
+    """Detect editorial column x0 anchors robustly without chart-label pollution."""
+    wide_body = [
+        ln
+        for ln in kept_lines
+        if 7.5 <= ln.max_size <= 10.5
+        and not ln.has_red
+        and (ln.x1 - ln.x0) >= page_w * 0.12
+    ]
+    if len(wide_body) >= 6:
+        clusters: list[list[float]] = []
+        for x in sorted(ln.x0 for ln in wide_body):
+            if not clusters or x - clusters[-1][0] > 12.0:
+                clusters.append([x])
+            else:
+                clusters[-1].append(x)
+
+        min_col_gap = page_w * 0.20
+        ranked = sorted(clusters, key=lambda c: (-len(c), c[0]))
+        accepted: list[float] = []
+        for cluster in ranked:
+            if accepted and len(cluster) < 2:
+                continue
+            rep_x = cluster[len(cluster) // 2]
+            if all(abs(rep_x - existing) >= min_col_gap for existing in accepted):
+                accepted.append(rep_x)
+                if len(accepted) >= 3:
+                    break
+        if accepted:
+            accepted.sort()
+            return accepted
+
+    body_x0s = [ln.x0 for ln in kept_lines if 7.5 <= ln.max_size <= 10.5]
+    col_starts: list[float] = []
+    for x in sorted(body_x0s):
+        if not col_starts or x - col_starts[-1] > page_w * 0.22:
+            col_starts.append(x)
+    return col_starts or [0.0]
+
+
+def _is_band_spanning_opener(
+    ln: _LineInfo,
+    *,
+    col_starts: Sequence[float],
+    page_w: float,
+) -> bool:
+    """Return True if a top-of-band line spans/centers across columns rather than sitting in one column."""
+    if len(col_starts) <= 1:
+        return True
+    width_frac = (ln.x1 - ln.x0) / page_w if page_w > 0 else 0.0
+    if width_frac > 0.50:
+        return True
+    # Straddles the boundary between column 0 and column 1
+    if ln.x0 < col_starts[1] - 10.0 and ln.x1 > col_starts[1] + 10.0:
+        return True
+    # Horizontally centered over the page (e.g. SCHUMPETER / Leaders kicker & standfirst)
+    mid_x = (ln.x0 + ln.x1) / 2.0
+    if abs(mid_x - page_w / 2.0) <= 55.0:
+        flush_left_in_col = any(abs(ln.x0 - cx) <= 12.0 for cx in col_starts)
+        if not flush_left_in_col:
+            return True
+    return False
+
+
+def _order_page_lines(page: pymupdf.Page) -> list[tuple[_LineInfo, str]]:
+    """Extract and order editorial page lines in natural reading order without headline teleportation."""
+    page_w = float(page.rect.width)
+    page_h = float(page.rect.height)
+    header_y_limit = page_h * 0.055
+    all_lines = _deduplicate_small_graphic_lines(_extract_page_lines(page))
+
+    # Detect "ALSO IN THIS SECTION" promo box bounding zone to exclude it from body text
+    also_box: tuple[float, float, float] | None = None
+    for ln in all_lines:
+        if "also in this section" in ln.text.lower():
+            also_box = (ln.x0 - 15.0, ln.x0 + 170.0, ln.y0 - 2.0)
+            break
+
+    kept_lines: list[_LineInfo] = []
+    drop_caps: list[_LineInfo] = []
+    for ln in all_lines:
+        if ln.y0 < header_y_limit and ln.max_size <= 11.5:
+            continue
+        if ln.max_size <= 2.5 or ln.text.strip().lower() == "c002":
+            continue
+        if also_box is not None:
+            ax0, ax1, ay0 = also_box
+            if ax0 <= ln.x0 <= ax1 and ln.y0 >= ay0:
+                continue
+        if _is_drop_cap(ln):
+            drop_caps.append(ln)
+            continue
+        cleaned_line = (
+            ln.text.replace("\u25b8", "").replace("\u23e9", "").replace("\u25a0", "").strip()
+        )
+        if not cleaned_line:
+            continue
+        kept_lines.append(ln)
+
+    if not kept_lines:
+        return []
+
+    col_starts = _detect_column_starts(kept_lines, page_w=page_w)
+
+    # Reattach drop caps onto their adjacent body line text
+    line_text_map: dict[int, str] = {}
+    for idx, ln in enumerate(kept_lines):
+        txt = (
+            ln.text.replace("\u25b8", "").replace("\u23e9", "").replace("\u25a0", "").strip()
+        )
+        line_text_map[idx] = txt
+
+    for dc in drop_caps:
+        dc_txt = dc.text.strip()
+        best_idx: int | None = None
+        best_score = 999.0
+        for idx, ln in enumerate(kept_lines):
+            if ln.max_size > 12.0:
+                continue
+            gap_x = ln.x0 - dc.x1
+            dy = abs(ln.y0 - dc.y0)
+            if ln.x0 >= dc.x0 and -2.0 <= gap_x <= 14.0 and dy <= 16.0:
+                score = abs(gap_x) + dy
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+        if best_idx is not None:
+            line_text_map[best_idx] = dc_txt + line_text_map[best_idx]
+
+    # Detect mid-page horizontal split bands (e.g. stacked 2-column Leaders pages)
+    body_ys = [
+        ln.y0
+        for ln in kept_lines
+        if 7.5 <= ln.max_size <= 10.5 and not ln.has_red and (ln.x1 - ln.x0) >= page_w * 0.12
+    ]
+    split_ys: list[float] = []
+    if len(col_starts) >= 2 and body_ys:
+        divider_candidates = sorted(
+            (
+                ln
+                for ln in kept_lines
+                if ln.max_size >= 16.0
+                and ln.y0 > page_h * 0.20
+                and ln.x0 < col_starts[1] - 10.0
+                and ln.x1 > col_starts[1] + 10.0
+                and any(by < ln.y0 - 25.0 for by in body_ys)
+            ),
+            key=lambda ln: (round(ln.y0, 1), ln.x0),
+        )
+        for cand in divider_candidates:
+            split_y = cand.y0 - 22.0
+            if not split_ys or split_y - split_ys[-1] > 55.0:
+                split_ys.append(split_y)
+
+    band_bounds: list[tuple[float, float]] = []
+    prev_y = -1.0
+    for sy in split_ys:
+        band_bounds.append((prev_y, sy))
+        prev_y = sy
+    band_bounds.append((prev_y, page_h + 100.0))
+
+    ordered_pairs: list[tuple[_LineInfo, str]] = []
+    for y_low, y_high in band_bounds:
+        band_indices = [
+            idx
+            for idx, ln in enumerate(kept_lines)
+            if y_low <= ln.y0 < y_high and line_text_map[idx]
+        ]
+        if not band_indices:
+            continue
+
+        band_body_ys = [
+            kept_lines[idx].y0
+            for idx in band_indices
+            if 7.5 <= kept_lines[idx].max_size <= 10.5
+            and not kept_lines[idx].has_red
+            and (kept_lines[idx].x1 - kept_lines[idx].x0) >= page_w * 0.12
+            and any(abs(kept_lines[idx].x0 - cx) <= 18.0 for cx in col_starts)
+        ]
+        if not band_body_ys:
+            band_body_ys = [
+                kept_lines[idx].y0
+                for idx in band_indices
+                if 7.5 <= kept_lines[idx].max_size <= 10.5
+                and not kept_lines[idx].has_red
+                and any(abs(kept_lines[idx].x0 - cx) <= 18.0 for cx in col_starts)
+            ]
+        min_body_y = min(band_body_ys) if band_body_ys else None
+
+        band_top: list[tuple[float, float, _LineInfo, str]] = []
+        column_buckets: list[list[tuple[float, float, _LineInfo, str]]] = [
+            [] for _ in col_starts
+        ]
+
+        for idx in band_indices:
+            ln = kept_lines[idx]
+            txt = line_text_map[idx]
+            is_strictly_above_body = min_body_y is not None and ln.y1 <= min_body_y + 2.0
+            if is_strictly_above_body and _is_band_spanning_opener(
+                ln,
+                col_starts=col_starts,
+                page_w=page_w,
+            ):
+                band_top.append((ln.y0, ln.x0, ln, txt))
+            else:
+                col_idx = min(
+                    range(len(col_starts)),
+                    key=lambda c: abs(ln.x0 - col_starts[c]),
+                )
+                column_buckets[col_idx].append((ln.y0, ln.x0, ln, txt))
+
+        band_top.sort(key=lambda item: (round(item[0], 1), item[1]))
+        ordered_pairs.extend((item[2], item[3]) for item in band_top)
+        for bucket in column_buckets:
+            bucket.sort(key=lambda item: (round(item[0], 1), item[1]))
+            ordered_pairs.extend((item[2], item[3]) for item in bucket)
+
+    return ordered_pairs
+
+
+def _locate_anchor_line_index(
+    ordered_lines: Sequence[tuple[_LineInfo, str]],
+    anchor: _ArticleAnchor,
+) -> int | None:
+    """Locate the starting index of an article anchor (including its kicker) in ordered lines."""
+    if not ordered_lines:
+        return None
+
+    hl_idx: int | None = None
+    best_dist = 999.0
+    for idx, (ln, _txt) in enumerate(ordered_lines):
+        if ln.max_size < 13.5:
+            continue
+        dy = abs(ln.y0 - anchor.y0)
+        dx = abs(ln.x0 - anchor.x0)
+        if dy <= 5.0 and dx <= 30.0:
+            dist = dy + dx * 0.25
+            if dist < best_dist:
+                best_dist = dist
+                hl_idx = idx
+
+    if hl_idx is None:
+        hl_tokens = _tokenize_for_matching(anchor.headline)
+        if hl_tokens:
+            for idx, (ln, txt) in enumerate(ordered_lines):
+                if ln.max_size < 13.5:
+                    continue
+                if hl_tokens & _tokenize_for_matching(txt):
+                    hl_idx = idx
+                    break
+
+    if hl_idx is None:
+        return None
+
+    start_idx = hl_idx
+    if anchor.kicker:
+        kicker_norm = clean_text(anchor.kicker).strip().lower()
+        for back in range(1, 3):
+            probe = hl_idx - back
+            if probe < 0:
+                break
+            pln, ptxt = ordered_lines[probe]
+            if abs(pln.y0 - anchor.effective_start_y0) <= 5.0 or (
+                kicker_norm and kicker_norm == clean_text(ptxt).strip().lower()
+            ):
+                start_idx = probe
+                break
+    return start_idx
+
+
 def _extract_clean_pages_text(
     doc: pymupdf.Document,
     pdf_pages: Sequence[int],
 ) -> str:
     """Extract clean, column-ordered, de-hyphenated text across editorial PDF pages."""
     page_texts: list[str] = []
-
     for pno in pdf_pages:
-        page = doc[pno - 1]
-        page_w = float(page.rect.width)
-        page_h = float(page.rect.height)
-        header_y_limit = page_h * 0.055
-        all_lines = _deduplicate_small_graphic_lines(_extract_page_lines(page))
-
-        # Detect "ALSO IN THIS SECTION" promo box bounding zone to exclude it from body text
-        also_box: tuple[float, float, float] | None = None
-        for ln in all_lines:
-            if "also in this section" in ln.text.lower():
-                also_box = (ln.x0 - 15.0, ln.x0 + 170.0, ln.y0 - 2.0)
-                break
-
-        kept_lines: list[_LineInfo] = []
-        drop_caps: list[_LineInfo] = []
-        for ln in all_lines:
-            if ln.y0 < header_y_limit and ln.max_size <= 11.5:
-                continue
-            if ln.max_size <= 2.5 or ln.text.strip().lower() == "c002":
-                continue
-            if also_box is not None:
-                ax0, ax1, ay0 = also_box
-                if ax0 <= ln.x0 <= ax1 and ln.y0 >= ay0:
-                    continue
-            if _is_drop_cap(ln):
-                drop_caps.append(ln)
-                continue
-            cleaned_line = ln.text.replace("\u25b8", "").replace("\u23e9", "").replace("\u25a0", "").strip()
-            if not cleaned_line:
-                continue
-            kept_lines.append(ln)
-
-        # Determine column layout (2-col vs 3-col) from normal body lines
-        body_x0s = [ln.x0 for ln in kept_lines if 7.5 <= ln.max_size <= 10.5]
-        # Cluster x0 positions into 1..3 columns
-        col_starts: list[float] = []
-        for x in sorted(body_x0s):
-            if not col_starts or x - col_starts[-1] > page_w * 0.22:
-                col_starts.append(x)
-        if not col_starts:
-            col_starts = [0.0]
-
-        # Reattach drop caps onto their adjacent body line text
-        line_text_map: dict[int, str] = {}
-        for idx, ln in enumerate(kept_lines):
-            txt = ln.text.replace("\u25b8", "").replace("\u23e9", "").replace("\u25a0", "").strip()
-            line_text_map[idx] = txt
-
-        for dc in drop_caps:
-            dc_txt = dc.text.strip()
-            best_idx: int | None = None
-            best_score = 999.0
-            for idx, ln in enumerate(kept_lines):
-                if ln.max_size > 12.0:
-                    continue
-                gap_x = ln.x0 - dc.x1
-                dy = abs(ln.y0 - dc.y0)
-                if ln.x0 >= dc.x0 and -2.0 <= gap_x <= 14.0 and dy <= 16.0:
-                    score = abs(gap_x) + dy
-                    if score < best_score:
-                        best_score = score
-                        best_idx = idx
-            if best_idx is not None:
-                line_text_map[best_idx] = dc_txt + line_text_map[best_idx]
-
-        # Separate full-width display headers (spanning > 45% width or above body) vs column lines
-        top_display: list[tuple[float, float, str]] = []
-        column_buckets: list[list[tuple[float, float, str]]] = [[] for _ in col_starts]
-
-        for idx, ln in enumerate(kept_lines):
-            txt = line_text_map[idx]
-            if not txt:
-                continue
-            width_frac = (ln.x1 - ln.x0) / page_w if page_w > 0 else 0.0
-            if ln.max_size >= 14.0 or width_frac > 0.55:
-                top_display.append((ln.y0, ln.x0, txt))
-            else:
-                # Assign to nearest column start
-                col_idx = min(
-                    range(len(col_starts)),
-                    key=lambda c: abs(ln.x0 - col_starts[c]),
-                )
-                column_buckets[col_idx].append((ln.y0, ln.x0, txt))
-
-        ordered_lines: list[str] = []
-        top_display.sort(key=lambda item: (round(item[0], 1), item[1]))
-        ordered_lines.extend(item[2] for item in top_display)
-        for bucket in column_buckets:
-            bucket.sort(key=lambda item: (round(item[0], 1), item[1]))
-            ordered_lines.extend(item[2] for item in bucket)
-
-        page_text = dehyphenate_lines(ordered_lines)
+        ordered = _order_page_lines(doc[pno - 1])
+        page_text = dehyphenate_lines([txt for _, txt in ordered])
         if page_text:
             page_texts.append(page_text)
-
     return "\n\n".join(page_texts)
+
+
+def _extract_article_body_text(
+    doc: pymupdf.Document,
+    pdf_pages: Sequence[int],
+    *,
+    target_anchor: _ArticleAnchor | None,
+    page_matched_anchors: dict[int, list[_ArticleAnchor]],
+    ordered_cache: dict[int, list[tuple[_LineInfo, str]]],
+) -> str:
+    """Extract target article body text bounded by matched anchors on shared pages.
+
+    Falls back safely to full reading-order page text whenever anchor boundaries
+    cannot be located reliably or would clip a real article down to suspiciously
+    few words.
+    """
+    if not pdf_pages:
+        return ""
+
+    def _get_ordered(pno: int) -> list[tuple[_LineInfo, str]]:
+        cached = ordered_cache.get(pno)
+        if cached is None:
+            cached = _order_page_lines(doc[pno - 1])
+            ordered_cache[pno] = cached
+        return cached
+
+    def _full_text() -> str:
+        parts = []
+        for pno in pdf_pages:
+            txt = dehyphenate_lines([t for _, t in _get_ordered(pno)])
+            if txt:
+                parts.append(txt)
+        return "\n\n".join(parts)
+
+    if target_anchor is None:
+        return _full_text()
+
+    pdf_start = pdf_pages[0]
+    pdf_end = pdf_pages[-1]
+    sliced_page_texts: list[str] = []
+
+    for pno in pdf_pages:
+        ordered = _get_ordered(pno)
+        if not ordered:
+            continue
+
+        page_anchors = page_matched_anchors.get(pno, [])
+        located: list[tuple[int, _ArticleAnchor]] = []
+        for anc in page_anchors:
+            pos = _locate_anchor_line_index(ordered, anc)
+            if pos is not None:
+                located.append((pos, anc))
+        located.sort(key=lambda item: item[0])
+
+        if pno == pdf_start:
+            my_pos: int | None = None
+            for pos, anc in located:
+                if anc == target_anchor:
+                    my_pos = pos
+                    break
+            if my_pos is None:
+                my_pos = _locate_anchor_line_index(ordered, target_anchor)
+            if my_pos is None:
+                return _full_text()
+
+            next_positions = [pos for pos, anc in located if pos > my_pos and anc != target_anchor]
+            slice_end = min(next_positions) if next_positions else len(ordered)
+            segment = ordered[my_pos:slice_end]
+        elif pno == pdf_end:
+            # Final continuation page: target article runs from start of page until first new article
+            slice_end = located[0][0] if located else len(ordered)
+            segment = ordered[:slice_end]
+        else:
+            segment = ordered
+
+        seg_text = dehyphenate_lines([t for _, t in segment])
+        if seg_text:
+            sliced_page_texts.append(seg_text)
+
+    sliced_text = "\n\n".join(sliced_page_texts)
+    if not sliced_text.strip():
+        return _full_text()
+
+    full_text = _full_text()
+    full_words = len(full_text.split())
+    sliced_words = len(sliced_text.split())
+    # Guard against clipping failure on dense real magazine pages while keeping short synthetic tests intact
+    if full_words >= 120 and sliced_words < 40:
+        return full_text
+    return sliced_text
 
 
 def _resolve_article_pdf_pages(
@@ -1226,16 +1513,24 @@ def parse_issue(
 
         # Match real headlines/kickers/standfirsts per start_pdf_page
         matched_anchors: dict[int, _ArticleAnchor | None] = {}
+        page_display_headlines: dict[int, list[str]] = {}
+        page_matched_anchors: dict[int, list[_ArticleAnchor]] = {}
         for start_pdf, idx_list in page_to_included.items():
             page_entries = [resolved_starts[i][0] for i in idx_list]
             anchors = _extract_page_anchors(doc[start_pdf - 1], section=page_entries[0].section)
+            page_display_headlines[start_pdf] = [a.headline for a in anchors if a.headline]
             matches = _match_entries_to_anchors(page_entries, anchors)
+            matched_on_page: list[_ArticleAnchor] = []
             for idx, anchor in zip(idx_list, matches, strict=True):
                 matched_anchors[idx] = anchor
+                if anchor is not None:
+                    matched_on_page.append(anchor)
+            page_matched_anchors[start_pdf] = matched_on_page
 
         # Slice boundaries and build ExtractedArticle records
         articles: list[ExtractedArticle] = []
         per_page_counter: dict[tuple[bool, int], int] = {}
+        ordered_page_cache: dict[int, list[tuple[_LineInfo, str]]] = {}
 
         for idx in included_indices:
             entry, start_pdf = resolved_starts[idx]
@@ -1278,7 +1573,13 @@ def parse_issue(
             kicker = anchor.kicker if anchor is not None else None
             standfirst = anchor.standfirst if anchor is not None else None
 
-            body_text = _extract_clean_pages_text(doc, article_pdf_pages)
+            body_text = _extract_article_body_text(
+                doc,
+                article_pdf_pages,
+                target_anchor=anchor,
+                page_matched_anchors=page_matched_anchors,
+                ordered_cache=ordered_page_cache,
+            )
             word_count = len(body_text.split())
 
             is_contiguous = article_pdf_pages == list(range(pdf_start, pdf_end + 1))
@@ -1302,6 +1603,7 @@ def parse_issue(
                     record=record,
                     body_text=body_text,
                     shared_start_page=len(page_to_included[start_pdf]) > 1,
+                    page_display_headlines=list(page_display_headlines.get(start_pdf, ())),
                 )
             )
 

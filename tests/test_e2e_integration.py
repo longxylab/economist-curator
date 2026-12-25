@@ -136,7 +136,7 @@ class _ConcurrentGoogleStubSDK:
         with self._lock:
             self.active_calls += 1
             self.peak_concurrency = max(self.peak_concurrency, self.active_calls)
-            if schema_name == "Stage1Result":
+            if schema_name == "Stage1LLMOutput":
                 self._active_s1 += 1
                 self.peak_stage1_concurrency = max(
                     self.peak_stage1_concurrency, self._active_s1
@@ -156,7 +156,7 @@ class _ConcurrentGoogleStubSDK:
             if self.delay > 0:
                 time.sleep(self.delay)
 
-            if schema_name == "Stage1Result":
+            if schema_name == "Stage1LLMOutput":
                 # SPEC 9.2: Stage 1 MUST receive text-only payloads
                 assert isinstance(contents, str), "Stage 1 must receive text-only string payload"
                 headline = self._extract_field(contents, "Extracted headline:")
@@ -189,16 +189,18 @@ class _ConcurrentGoogleStubSDK:
                 if headline in self.pass_headlines:
                     return _FakeGeminiResp(
                         f'{{"confirmed_headline": "{headline}", '
-                        f'"article_type": "analysis", "preliminary_score": 8.5, '
-                        f'"pass_to_stage2": true, "signals": ["deep evidence"], '
+                        f'"article_type": "analysis", "signals": ["deep evidence"], '
+                        f'"key_gaps": "局部样本有待核查。", "preliminary_score": 8.5, '
+                        f'"pass_to_stage2": true, '
                         f'"triage_reason": "论证扎实，进入复审。"}}',
                         500,
                         60,
                     )
                 return _FakeGeminiResp(
                     f'{{"confirmed_headline": "{headline or "Routine"}", '
-                    f'"article_type": "news", "preliminary_score": 6.0, '
-                    f'"pass_to_stage2": false, "signals": [], '
+                    f'"article_type": "news", "signals": [], '
+                    f'"key_gaps": "仅为常规资讯跟进。", "preliminary_score": 6.0, '
+                    f'"pass_to_stage2": false, '
                     f'"triage_reason": "常规报道。"}}',
                     300,
                     40,
@@ -308,7 +310,7 @@ class _ConcurrentGoogleStubSDK:
         finally:
             with self._lock:
                 self.active_calls -= 1
-                if schema_name == "Stage1Result":
+                if schema_name == "Stage1LLMOutput":
                     self._active_s1 -= 1
                 elif schema_name == "Stage2LLMOutput":
                     self._active_s2 -= 1
@@ -395,7 +397,7 @@ class _ConcurrentOpenAIStubSDK:
         with self._lock:
             self.active_calls += 1
             self.peak_concurrency = max(self.peak_concurrency, self.active_calls)
-            if schema_name == "Stage1Result":
+            if schema_name == "Stage1LLMOutput":
                 self._active_s1 += 1
                 self.peak_stage1_concurrency = max(
                     self.peak_stage1_concurrency, self._active_s1
@@ -412,14 +414,14 @@ class _ConcurrentOpenAIStubSDK:
                 s1_idx = s2_idx = 0
 
         try:
-            if schema_name == "Stage1Result" and self._s1_barrier is not None and s1_idx <= self._s1_sync_count:
+            if schema_name == "Stage1LLMOutput" and self._s1_barrier is not None and s1_idx <= self._s1_sync_count:
                 self._s1_barrier.wait()
             elif schema_name == "Stage2LLMOutput" and self._s2_barrier is not None and s2_idx <= self._s2_sync_count:
                 self._s2_barrier.wait()
             if self.delay > 0:
                 time.sleep(self.delay)
 
-            if schema_name == "Stage1Result":
+            if schema_name == "Stage1LLMOutput":
                 assert model == self.expected_stage1_model
                 assert isinstance(user_content, str)
                 headline = self._extract_field(user_content, "Extracted headline:")
@@ -449,16 +451,18 @@ class _ConcurrentOpenAIStubSDK:
                 if headline in self.pass_headlines:
                     text = (
                         f'{{"confirmed_headline": "{headline}", '
-                        f'"article_type": "analysis", "preliminary_score": 8.5, '
-                        f'"pass_to_stage2": true, "signals": ["strong evidence"], '
+                        f'"article_type": "analysis", "signals": ["strong evidence"], '
+                        f'"key_gaps": "部分边界需核查。", "preliminary_score": 8.5, '
+                        f'"pass_to_stage2": true, '
                         f'"triage_reason": "高信息增量，进入第二阶段。"}}'
                     )
                     usage = SimpleNamespace(prompt_tokens=480, completion_tokens=65)
                 else:
                     text = (
                         f'{{"confirmed_headline": "{headline or "Routine"}", '
-                        f'"article_type": "news", "preliminary_score": 6.0, '
-                        f'"pass_to_stage2": false, "signals": [], '
+                        f'"article_type": "news", "signals": [], '
+                        f'"key_gaps": "常规动态梳理。", "preliminary_score": 6.0, '
+                        f'"pass_to_stage2": false, '
                         f'"triage_reason": "常规资讯报道。"}}'
                     )
                     usage = SimpleNamespace(prompt_tokens=280, completion_tokens=35)
@@ -563,7 +567,7 @@ class _ConcurrentOpenAIStubSDK:
         finally:
             with self._lock:
                 self.active_calls -= 1
-                if schema_name == "Stage1Result":
+                if schema_name == "Stage1LLMOutput":
                     self._active_s1 -= 1
                 elif schema_name == "Stage2LLMOutput":
                     self._active_s2 -= 1
@@ -690,7 +694,7 @@ class TestBoundedConcurrencyAndThreadSafety:
             contents_start=5,
         )
         cfg_file = tmp_path / "config.toml"
-        cfg_file.write_text("", encoding="utf-8")
+        cfg_file.write_text("[judging]\nstage1_max_pass_rate = 0.0\n", encoding="utf-8")
 
         mock_sdk = _ConcurrentOpenAIStubSDK(
             expected_stage1_model="gpt-6-luna",
@@ -1422,3 +1426,71 @@ class TestSpecSection92FullE2EIntegration:
         assert 'href="Turning-point.pdf"' in html
         assert 'href="Turning-point%20%282026-11-14%29.pdf"' in html
         assert "openai/gpt-6-luna" in IssueStore(out_dir).load_issue("2026-11-14").config_snapshot.stage1_model
+
+    def test_stage1_max_pass_rate_cap_and_headline_guard_in_live_pipeline(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        inbox = tmp_path / "inbox"
+        inbox.mkdir()
+        out_dir = tmp_path / "output"
+        pdf = _build_comprehensive_synthetic_issue(
+            inbox / "The_Economist_Asia_Edition_-_14_November_2026.pdf",
+            contents_start=5,
+        )
+        cfg_file = tmp_path / "config.toml"
+        # Default stage1_max_pass_rate = 0.35 on 11 articles -> ceil(3.85) = 4 max Stage 2 calls!
+        cfg_file.write_text("", encoding="utf-8")
+
+        class _OverEagerCorruptingSDK(_ConcurrentOpenAIStubSDK):
+            def create(self, **kwargs: Any) -> Any:
+                rf = kwargs.get("response_format", {})
+                schema_name = rf.get("json_schema", {}).get("name", "")
+                if schema_name == "Stage1LLMOutput":
+                    user_content = kwargs["messages"][-1]["content"]
+                    headline = self._extract_field(user_content, "Extracted headline:")
+                    with self._lock:
+                        self.stage1_calls.append(dict(kwargs))
+                    # All articles pass at >= 8.0, and Surveying the surveys gets corrupted to a dateline!
+                    score = 9.0 if headline == "Surveying the surveys" else 8.0
+                    returned_hl = "AGUA BONITA" if headline == "Surveying the surveys" else headline
+                    text = (
+                        f'{{"confirmed_headline": "{returned_hl}", '
+                        f'"article_type": "analysis", "signals": ["evidence"], '
+                        f'"key_gaps": "待二阶段核查。", "preliminary_score": {score}, '
+                        f'"pass_to_stage2": true, "triage_reason": "送审。"}}'
+                    )
+                    return SimpleNamespace(
+                        choices=[SimpleNamespace(message=SimpleNamespace(content=text))],
+                        usage=SimpleNamespace(prompt_tokens=300, completion_tokens=40),
+                    )
+                return super().create(**kwargs)
+
+        mock_sdk = _OverEagerCorruptingSDK(
+            winner_headlines={"Surveying the surveys"},
+        )
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("API_PROVIDER", raising=False)
+        monkeypatch.setenv("AIHUBMIX_API_KEY", "test-ahm-key")
+        monkeypatch.setattr(
+            cli,
+            "create_llm_client",
+            lambda cfg: AiHubMixClient(sdk_client=mock_sdk),
+        )
+
+        code = cli.main(
+            ["run", str(pdf), "--output", str(out_dir), "--config", str(cfg_file)]
+        )
+        assert code == 0
+        saved = IssueStore(out_dir).load_issue("2026-11-14")
+        assert saved is not None
+        import math
+
+        expected_cap = math.ceil(len(saved.articles) * 0.35)
+        assert len(mock_sdk.stage2_calls) == expected_cap
+        # Corrupted "AGUA BONITA" must be sanitized back to "Surveying the surveys" BEFORE Stage 2!
+        s2_headlines = {c["headline"] for c in mock_sdk.stage2_calls}
+        assert "Surveying the surveys" in s2_headlines
+        assert "AGUA BONITA" not in s2_headlines
+        assert (out_dir / "Surveying the surveys.pdf").is_file()
