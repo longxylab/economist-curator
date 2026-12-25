@@ -27,6 +27,7 @@ from economist_curator.judging.client import (
     extract_openai_usage_tokens,
     extract_usage_tokens,
     parse_retry_after,
+    repair_json_text,
     strip_json_fences,
 )
 from economist_curator.models import Stage1Result, Stage2LLMOutput
@@ -881,3 +882,206 @@ class TestAiHubMixClientStructuredCalls:
         assert len(sleeps) == 2
         assert sleeps[0] >= 5.0
         assert sleeps[1] >= 4.0
+
+
+class TestJsonRepairLayer:
+    def test_repair_json_text_fixes_real_world_mendacious_unescaped_chinese_quotes(self) -> None:
+        raw = (
+            '{"confirmed_headline":"Mendacious",'
+            '"confirmed_printed_pages":"55-56",'
+            '"scores":{"info_gain":2.5,"evidence_argument":2.5,'
+            '"long_term_value":1.5,"reading_roi":1.5},'
+            '"has_irreplaceable_strength":false,'
+            '"standout_strength":"把"人圈"的变现链条拆得很实：通过"空壳男性账号"批量引流，再以"代聊"方式向目标收割。",'
+            '"main_weakness":"对"人圈"跨国执法与平台治理盲区讨论仍不够深入。",'
+            '"worth_full_read":true,'
+            '"recommendation_reason":"拆解东南亚"人圈"与"空壳男性账号"的灰产变现链条。"}'
+        )
+        repaired = repair_json_text(raw)
+        parsed = Stage2LLMOutput.model_validate_json(repaired)
+        assert parsed.confirmed_headline == "Mendacious"
+        assert '"人圈"' in parsed.standout_strength
+        assert '"空壳男性账号"' in parsed.standout_strength
+        assert '"代聊"' in parsed.standout_strength
+        assert '"人圈"' in parsed.main_weakness
+        assert '"空壳男性账号"' in parsed.recommendation_reason
+
+    def test_repair_json_text_handles_quotes_near_commas_colons_braces_and_string_edges(
+        self,
+    ) -> None:
+        expected_keys = {
+            "confirmed_headline",
+            "confirmed_printed_pages",
+            "scores",
+            "info_gain",
+            "evidence_argument",
+            "long_term_value",
+            "reading_roi",
+            "has_irreplaceable_strength",
+            "standout_strength",
+            "main_weakness",
+            "worth_full_read",
+            "recommendation_reason",
+        }
+        raw = (
+            '{"confirmed_headline":"Mendacious",'
+            '"confirmed_printed_pages":"",'
+            '"scores":{"info_gain":2.5,"evidence_argument":2.5,'
+            '"long_term_value":1.5,"reading_roi":1.5,},'
+            '"has_irreplaceable_strength":false,'
+            '"standout_strength":""人圈", "空壳男性账号": "话术"都是灰产；标题"Mendacious": 聚焦骗局，重点剖析所谓"人圈"",'
+            '"main_weakness":"把\\"已转义\\"和"未转义"混用，还含换行\n和尾反斜杠\\\\",'
+            '"worth_full_read":true,'
+            '"recommendation_reason":"保留“中文引号”与「直角引号」，并拆解"人圈""}'
+        )
+        repaired = repair_json_text(raw, expected_keys=expected_keys)
+        parsed = Stage2LLMOutput.model_validate_json(repaired)
+        assert parsed.confirmed_printed_pages == ""
+        assert parsed.standout_strength == (
+            '"人圈", "空壳男性账号": "话术"都是灰产；标题"Mendacious": 聚焦骗局，重点剖析所谓"人圈"'
+        )
+        assert parsed.main_weakness == '把"已转义"和"未转义"混用，还含换行\n和尾反斜杠\\'
+        assert parsed.recommendation_reason == '保留“中文引号”与「直角引号」，并拆解"人圈"'
+
+    def test_repair_json_text_handles_surrounding_prose_fences_and_array_quotes(self) -> None:
+        raw = (
+            "以下是评审结果：\n"
+            "```json\n"
+            '{"confirmed_headline": "Mendacious", '
+            '"article_type": "investigation", '
+            '"signals": ["拆解"人圈"灰产", "追踪"空壳男性账号"链条"], '
+            '"key_gaps": "对监管后续效果缺少长期追踪。", '
+            '"preliminary_score": 8.0, '
+            '"pass_to_stage2": true, '
+            '"triage_reason": "一线暗访拆解"人圈"运作机制。"}\n'
+            "```\n"
+            "供参考。"
+        )
+        repaired = repair_json_text(raw)
+        parsed = Stage1Result.model_validate_json(repaired)
+        assert parsed.signals == ['拆解"人圈"灰产', '追踪"空壳男性账号"链条']
+        assert parsed.triage_reason == '一线暗访拆解"人圈"运作机制。'
+
+    def test_repair_json_text_handles_array_inline_commas_unicode_escapes_and_prose_braces(
+        self,
+    ) -> None:
+        # Array element containing unescaped `, "代聊"模式"`, invalid escape `\%`, unicode escape,
+        # and leading prose containing `{json}` before the real JSON object.
+        raw = (
+            "Note (format {json}):\n"
+            '{"confirmed_headline": "Mendacious", '
+            '"article_type": "investigation", '
+            '"signals": ["所谓"人圈", "代聊"模式", "覆盖率约40\\%\\u2014\\u2014数据扎实"], '
+            '"key_gaps": "12" 屏幕测试细节较少。", '
+            '"preliminary_score": 8.0, '
+            '"pass_to_stage2": true, '
+            '"triage_reason": "拆解"人圈"模式。"}'
+        )
+        repaired = repair_json_text(raw)
+        parsed = Stage1Result.model_validate_json(repaired)
+        assert parsed.signals == ['所谓"人圈", "代聊"模式', "覆盖率约40\\%——数据扎实"]
+        assert parsed.key_gaps == '12" 屏幕测试细节较少。'
+        assert parsed.triage_reason == '拆解"人圈"模式。'
+
+    def test_repair_json_text_rejects_unrepairable_non_json(self) -> None:
+        with pytest.raises(ValueError):
+            repair_json_text("not json at all")
+        with pytest.raises(ValueError):
+            repair_json_text('{"confirmed_headline": "truncated')
+
+    def test_aihubmix_openrouter_and_gemini_repair_unescaped_quotes_without_api_retry(
+        self,
+    ) -> None:
+        malformed_stage2 = (
+            '{"confirmed_headline":"Mendacious",'
+            '"confirmed_printed_pages":"55-56",'
+            '"scores":{"info_gain":2.5,"evidence_argument":2.5,'
+            '"long_term_value":1.5,"reading_roi":1.5},'
+            '"has_irreplaceable_strength":false,'
+            '"standout_strength":"把"人圈"的变现链条拆得很实：通过"空壳男性账号"拉客。",'
+            '"main_weakness":"对跨境执法难点着墨有限。",'
+            '"worth_full_read":true,'
+            '"recommendation_reason":"拆解"人圈"灰产变现链条。"}'
+        )
+
+        # AiHubMix client: succeeds on 1st call, 0 repair retries
+        ahm_sdk = _FakeOpenAISDKClient(
+            [_FakeOpenAIResponse(malformed_stage2, prompt_tokens=3000, completion_tokens=200)]
+        )
+        ahm_res = AiHubMixClient(sdk_client=ahm_sdk, max_schema_repairs=2).generate_structured(
+            model="claude-sonnet-5-6",
+            contents="Evaluate Mendacious",
+            response_schema=Stage2LLMOutput,
+            reasoning_effort="low",
+        )
+        assert ahm_res.parsed.confirmed_headline == "Mendacious"
+        assert '"人圈"' in ahm_res.parsed.standout_strength
+        assert ahm_res.attempts == 1
+        assert ahm_res.repair_attempts == 0
+        assert len(ahm_sdk.completions.calls) == 1
+
+        # OpenRouter client: succeeds on 1st call, 0 repair retries
+        or_sdk = _FakeOpenAISDKClient(
+            [_FakeOpenAIResponse(malformed_stage2, prompt_tokens=3000, completion_tokens=200)]
+        )
+        or_res = OpenRouterClient(sdk_client=or_sdk, max_schema_repairs=2).generate_structured(
+            model="anthropic/claude-sonnet-5.6",
+            contents="Evaluate Mendacious",
+            response_schema=Stage2LLMOutput,
+            reasoning_effort="low",
+        )
+        assert or_res.parsed.confirmed_headline == "Mendacious"
+        assert or_res.attempts == 1
+        assert or_res.repair_attempts == 0
+        assert len(or_sdk.completions.calls) == 1
+
+        # Gemini client: succeeds on 1st call, 0 repair retries
+        gem_sdk = _FakeSDKClient(
+            [_FakeResponse(malformed_stage2, prompt_tokens=3000, candidates_tokens=200)]
+        )
+        gem_res = GeminiClient(sdk_client=gem_sdk, max_schema_repairs=2).generate_structured(
+            model="gemini-2.5-pro",
+            contents="Evaluate Mendacious",
+            response_schema=Stage2LLMOutput,
+        )
+        assert gem_res.parsed.confirmed_headline == "Mendacious"
+        assert gem_res.attempts == 1
+        assert gem_res.repair_attempts == 0
+        assert len(gem_sdk.models.calls) == 1
+
+    def test_repaired_json_still_enforces_pydantic_schema_validation_and_surfaces_real_error(
+        self,
+    ) -> None:
+        # Unescaped quotes AND invalid 0.3 step score -> local repair fixes JSON syntax,
+        # then Pydantic catches the real 0.5-step error and reports it in the repair retry.
+        malformed_bad_score = (
+            '{"confirmed_headline":"Mendacious",'
+            '"confirmed_printed_pages":"55-56",'
+            '"scores":{"info_gain":2.3,"evidence_argument":2.5,'
+            '"long_term_value":1.5,"reading_roi":1.5},'
+            '"has_irreplaceable_strength":false,'
+            '"standout_strength":"把"人圈"的变现链条拆得很实。",'
+            '"main_weakness":"对跨境执法难点着墨有限。",'
+            '"worth_full_read":true,'
+            '"recommendation_reason":"拆解"人圈"灰产变现链条。"}'
+        )
+        fixed_score = malformed_bad_score.replace('"info_gain":2.3', '"info_gain":2.5')
+
+        sdk = _FakeOpenAISDKClient(
+            [
+                _FakeOpenAIResponse(malformed_bad_score, prompt_tokens=1000, completion_tokens=100),
+                _FakeOpenAIResponse(fixed_score, prompt_tokens=1100, completion_tokens=110),
+            ]
+        )
+        client = AiHubMixClient(sdk_client=sdk, max_schema_repairs=2)
+        res = client.generate_structured(
+            model="claude-sonnet-5-6",
+            contents="Evaluate Mendacious",
+            response_schema=Stage2LLMOutput,
+            reasoning_effort="low",
+        )
+        assert res.parsed.scores.info_gain == 2.5
+        assert res.repair_attempts == 1
+        assert len(sdk.completions.calls) == 2
+        retry_msg = str(sdk.completions.calls[1]["messages"][-1]["content"])
+        assert "info_gain" in retry_msg and "0.5" in retry_msg

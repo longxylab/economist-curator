@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import json
 import random
 import re
 import time
@@ -52,6 +53,23 @@ _JSON_FENCE_RE = re.compile(
     r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
     re.IGNORECASE | re.DOTALL,
 )
+_EMBEDDED_JSON_FENCE_RE = re.compile(
+    r"```(?:json)?\s*\n?(.*?)\n?\s*```",
+    re.IGNORECASE | re.DOTALL,
+)
+_JSON_OBJECT_START_RE = re.compile(r'\{\s*"')
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_HEX4_RE = re.compile(r"[0-9a-fA-F]{4}")
+_SIMPLE_ESCAPES: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+}
 
 
 class LLMClientError(Exception):
@@ -153,11 +171,518 @@ class LLMClient(Protocol):
 
 def strip_json_fences(raw_text: str) -> str:
     """Remove optional surrounding ```json ... ``` markdown fences."""
-    cleaned = raw_text.strip()
+    cleaned = raw_text.lstrip("\ufeff").strip()
     match = _JSON_FENCE_RE.match(cleaned)
     if match:
         return match.group(1).strip()
     return cleaned
+
+
+class _RepairParseError(ValueError):
+    """Internal error raised when malformed JSON cannot be deterministically repaired."""
+
+
+def _extract_json_candidates(raw_text: str) -> list[str]:
+    """Return ordered plausible JSON payload candidates extracted from raw LLM text."""
+    cleaned = strip_json_fences(raw_text)
+    if not cleaned:
+        return []
+
+    candidates: list[str] = []
+
+    def _add(text: str) -> None:
+        stripped = text.strip()
+        if stripped and stripped not in candidates:
+            candidates.append(stripped)
+
+    primary = _extract_json_candidate(cleaned)
+    _add(primary)
+
+    # Fallback when leading prose itself contains `{...}` before the real JSON object
+    obj_match = _JSON_OBJECT_START_RE.search(cleaned)
+    if obj_match:
+        start = obj_match.start()
+        end_idx = cleaned.rfind("}")
+        if end_idx > start:
+            _add(cleaned[start : end_idx + 1])
+
+    return candidates
+
+
+def _extract_json_candidate(raw_text: str) -> str:
+    """Extract the most plausible JSON payload from raw LLM text (handling prose & fences)."""
+    cleaned = strip_json_fences(raw_text)
+    if not cleaned:
+        return ""
+    if cleaned[0] in "{[":
+        closing = "}" if cleaned[0] == "{" else "]"
+        if cleaned[-1] != closing:
+            end_idx = cleaned.rfind(closing)
+            if end_idx != -1:
+                return cleaned[: end_idx + 1]
+        return cleaned
+
+    fence_match = _EMBEDDED_JSON_FENCE_RE.search(cleaned)
+    if fence_match:
+        inner = fence_match.group(1).strip()
+        if inner:
+            return _extract_json_candidate(inner)
+
+    obj_start = cleaned.find("{")
+    arr_start = cleaned.find("[")
+    starts = [idx for idx in (obj_start, arr_start) if idx != -1]
+    if not starts:
+        return cleaned
+    start = min(starts)
+    closing = "}" if cleaned[start] == "{" else "]"
+    end_idx = cleaned.rfind(closing)
+    if end_idx > start:
+        return cleaned[start : end_idx + 1]
+    return cleaned[start:]
+
+
+class _JSONRepairParser:
+    """Context-aware recursive-descent JSON repair parser.
+
+    Safely repairs common LLM JSON formatting mistakes—especially unescaped ASCII
+    double quotes inside Chinese/English string values, raw newlines/tabs in strings,
+    invalid backslash escapes, and trailing commas—without altering valid JSON values.
+    """
+
+    def __init__(
+        self,
+        text: str,
+        *,
+        expected_keys: AbstractSet[str] | None = None,
+    ) -> None:
+        self._text = text
+        self._n = len(text)
+        self._pos = 0
+        self._expected_keys = expected_keys
+        self._stack: list[str] = []
+
+    def parse(self) -> Any:
+        self._skip_ws()
+        if self._pos >= self._n:
+            raise _RepairParseError("Empty JSON input")
+        value = self._parse_value(string_mode="root")
+        self._skip_ws()
+        if self._pos != self._n:
+            raise _RepairParseError(f"Unexpected trailing data at position {self._pos}")
+        return value
+
+    def _skip_ws_from(self, idx: int) -> int:
+        text = self._text
+        n = self._n
+        while idx < n and text[idx] in " \t\r\n":
+            idx += 1
+        return idx
+
+    def _skip_ws(self) -> None:
+        self._pos = self._skip_ws_from(self._pos)
+
+    def _is_word_boundary(self, idx: int) -> bool:
+        return idx >= self._n or self._text[idx] in " \t\r\n,}]"
+
+    def _starts_json_value(self, idx: int) -> bool:
+        if idx >= self._n:
+            return False
+        ch = self._text[idx]
+        if ch in '{"[-0123456789':
+            return True
+        if self._text.startswith("true", idx) and self._is_word_boundary(idx + 4):
+            return True
+        if self._text.startswith("false", idx) and self._is_word_boundary(idx + 5):
+            return True
+        if self._text.startswith("null", idx) and self._is_word_boundary(idx + 4):
+            return True
+        return False
+
+    def _valid_after_container_close(self, close_idx: int) -> bool:
+        after = self._skip_ws_from(close_idx + 1)
+        if len(self._stack) <= 1:
+            return after >= self._n
+        if after >= self._n:
+            return False
+        parent = self._stack[-2]
+        nxt = self._text[after]
+        if parent == "object":
+            if nxt == "}":
+                return True
+            if nxt == ",":
+                after_comma = self._skip_ws_from(after + 1)
+                if after_comma < self._n and self._text[after_comma] == "}":
+                    return True
+                return self._looks_like_object_key_entry(after_comma)
+            return False
+        if nxt == "]":
+            return True
+        if nxt == ",":
+            after_comma = self._skip_ws_from(after + 1)
+            if after_comma < self._n and self._text[after_comma] == "]":
+                return True
+            return self._starts_json_value(after_comma)
+        return False
+
+    def _looks_like_object_key_entry(self, idx: int) -> bool:
+        if idx >= self._n or self._text[idx] != '"':
+            return False
+        pos = idx + 1
+        key_chars: list[str] = []
+        while pos < self._n:
+            ch = self._text[pos]
+            if ch in "\r\n":
+                return False
+            if ch == "\\":
+                if pos + 1 >= self._n:
+                    return False
+                nxt = self._text[pos + 1]
+                key_chars.append(_SIMPLE_ESCAPES.get(nxt, nxt))
+                pos += 2
+                continue
+            if ch == '"':
+                break
+            key_chars.append(ch)
+            pos += 1
+        else:
+            return False
+
+        key = "".join(key_chars)
+        if not key:
+            return False
+        if self._expected_keys is not None and key not in self._expected_keys:
+            return False
+
+        after_key = self._skip_ws_from(pos + 1)
+        if after_key >= self._n or self._text[after_key] != ":":
+            return False
+        after_colon = self._skip_ws_from(after_key + 1)
+        return self._starts_json_value(after_colon)
+
+    def _looks_like_inline_quoted_continuation(self, start_quote_idx: int) -> bool:
+        """Detect patterns like `["所谓"人圈", "代聊"模式", ...]` where `, "代聊"` continues the element."""
+        if start_quote_idx + 1 >= self._n or self._text[start_quote_idx + 1] == '"':
+            return False
+        pos = start_quote_idx + 1
+        while pos < self._n:
+            ch = self._text[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == '"':
+                after_q2 = self._skip_ws_from(pos + 1)
+                if after_q2 >= self._n or self._text[after_q2] in ",]":
+                    return False
+                # Scan for the next unescaped quote; if it ends at `,` or `]`, segment had 3 quotes
+                pos += 1
+                while pos < self._n:
+                    ch2 = self._text[pos]
+                    if ch2 == "\\":
+                        pos += 2
+                        continue
+                    if ch2 == '"':
+                        after_q3 = self._skip_ws_from(pos + 1)
+                        return after_q3 < self._n and self._text[after_q3] in ",]"
+                    pos += 1
+                return False
+            pos += 1
+        return False
+
+    def _is_closing_quote(self, quote_pos: int, mode: str, inner_quotes: int) -> bool:
+        next_pos = self._skip_ws_from(quote_pos + 1)
+        if mode == "root":
+            return next_pos >= self._n
+        if next_pos >= self._n:
+            return False
+        next_ch = self._text[next_pos]
+
+        if mode == "key":
+            return next_ch == ":"
+
+        if mode == "object_value":
+            if next_ch == "}":
+                return self._valid_after_container_close(next_pos)
+            if next_ch == ",":
+                after_comma = self._skip_ws_from(next_pos + 1)
+                if after_comma < self._n and self._text[after_comma] == "}":
+                    return self._valid_after_container_close(after_comma)
+                return self._looks_like_object_key_entry(after_comma)
+            return False
+
+        if mode == "array_value":
+            if next_ch == "]":
+                return self._valid_after_container_close(next_pos)
+            if next_ch == ",":
+                after_comma = self._skip_ws_from(next_pos + 1)
+                if after_comma < self._n and self._text[after_comma] == "]":
+                    return self._valid_after_container_close(after_comma)
+                if not self._starts_json_value(after_comma):
+                    return False
+                if inner_quotes % 2 == 1 and self._text[after_comma] == '"':
+                    if self._looks_like_inline_quoted_continuation(after_comma):
+                        return False
+                return True
+            return False
+
+        return False
+
+    def _decode_unicode_escape(self, pos: int) -> tuple[str, int]:
+        hex_part = self._text[pos + 2 : pos + 6]
+        if len(hex_part) == 4 and _HEX4_RE.fullmatch(hex_part):
+            code = int(hex_part, 16)
+            if 0xD800 <= code <= 0xDBFF and self._text[pos + 6 : pos + 8] == "\\u":
+                low_hex = self._text[pos + 8 : pos + 12]
+                if len(low_hex) == 4 and _HEX4_RE.fullmatch(low_hex):
+                    low = int(low_hex, 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        return json.loads(f'"{self._text[pos : pos + 12]}"'), 12
+            return chr(code), 6
+        return "\\u", 2
+
+    def _parse_string(self, mode: str) -> str:
+        if self._pos >= self._n or self._text[self._pos] != '"':
+            raise _RepairParseError(f"Expected '\"' at position {self._pos}")
+        self._pos += 1
+        chars: list[str] = []
+        inner_quotes = 0
+
+        while self._pos < self._n:
+            ch = self._text[self._pos]
+            if ch == "\\":
+                if self._pos + 1 >= self._n:
+                    raise _RepairParseError("Unterminated escape sequence at end of string")
+                nxt = self._text[self._pos + 1]
+                if nxt in _SIMPLE_ESCAPES:
+                    chars.append(_SIMPLE_ESCAPES[nxt])
+                    self._pos += 2
+                elif nxt == "u":
+                    decoded, consumed = self._decode_unicode_escape(self._pos)
+                    chars.append(decoded)
+                    self._pos += consumed
+                elif nxt == "'":
+                    chars.append("'")
+                    self._pos += 2
+                else:
+                    chars.append("\\")
+                    chars.append(nxt)
+                    self._pos += 2
+                continue
+
+            if ch == '"':
+                if self._is_closing_quote(self._pos, mode, inner_quotes):
+                    self._pos += 1
+                    return "".join(chars)
+                chars.append('"')
+                inner_quotes += 1
+                self._pos += 1
+                continue
+
+            chars.append(ch)
+            self._pos += 1
+
+        raise _RepairParseError("Unterminated string literal")
+
+    def _parse_number(self) -> int | float:
+        match = _JSON_NUMBER_RE.match(self._text, self._pos)
+        if not match:
+            raise _RepairParseError(f"Invalid number at position {self._pos}")
+        raw_num = match.group(0)
+        end_pos = match.end()
+        if not self._is_word_boundary(end_pos):
+            raise _RepairParseError(f"Unexpected character after number at position {end_pos}")
+        self._pos = end_pos
+        return json.loads(raw_num)
+
+    def _parse_value(self, *, string_mode: str) -> Any:
+        self._skip_ws()
+        if self._pos >= self._n:
+            raise _RepairParseError("Unexpected end of JSON input")
+        ch = self._text[self._pos]
+        if ch == "{":
+            return self._parse_object()
+        if ch == "[":
+            return self._parse_array()
+        if ch == '"':
+            return self._parse_string(string_mode)
+        if ch == "t" and self._text.startswith("true", self._pos) and self._is_word_boundary(self._pos + 4):
+            self._pos += 4
+            return True
+        if ch == "f" and self._text.startswith("false", self._pos) and self._is_word_boundary(self._pos + 5):
+            self._pos += 5
+            return False
+        if ch == "n" and self._text.startswith("null", self._pos) and self._is_word_boundary(self._pos + 4):
+            self._pos += 4
+            return None
+        if ch == "-" or ch.isdigit():
+            return self._parse_number()
+        raise _RepairParseError(f"Unexpected character {ch!r} at position {self._pos}")
+
+    def _parse_object(self) -> dict[str, Any]:
+        self._pos += 1  # consume '{'
+        self._stack.append("object")
+        obj: dict[str, Any] = {}
+        try:
+            self._skip_ws()
+            if self._pos < self._n and self._text[self._pos] == "}":
+                self._pos += 1
+                return obj
+            while self._pos < self._n:
+                self._skip_ws()
+                if self._pos < self._n and self._text[self._pos] == "}":
+                    self._pos += 1
+                    return obj
+                key = self._parse_string("key")
+                self._skip_ws()
+                if self._pos >= self._n or self._text[self._pos] != ":":
+                    raise _RepairParseError(
+                        f"Expected ':' after key {key!r} at position {self._pos}"
+                    )
+                self._pos += 1
+                val = self._parse_value(string_mode="object_value")
+                obj[key] = val
+                self._skip_ws()
+                if self._pos < self._n and self._text[self._pos] == ",":
+                    self._pos += 1
+                    continue
+                if self._pos < self._n and self._text[self._pos] == "}":
+                    self._pos += 1
+                    return obj
+                raise _RepairParseError(f"Expected ',' or '}}' at position {self._pos}")
+            raise _RepairParseError("Unterminated JSON object")
+        finally:
+            self._stack.pop()
+
+    def _parse_array(self) -> list[Any]:
+        self._pos += 1  # consume '['
+        self._stack.append("array")
+        arr: list[Any] = []
+        try:
+            self._skip_ws()
+            if self._pos < self._n and self._text[self._pos] == "]":
+                self._pos += 1
+                return arr
+            while self._pos < self._n:
+                self._skip_ws()
+                if self._pos < self._n and self._text[self._pos] == "]":
+                    self._pos += 1
+                    return arr
+                val = self._parse_value(string_mode="array_value")
+                arr.append(val)
+                self._skip_ws()
+                if self._pos < self._n and self._text[self._pos] == ",":
+                    self._pos += 1
+                    continue
+                if self._pos < self._n and self._text[self._pos] == "]":
+                    self._pos += 1
+                    return arr
+                raise _RepairParseError(f"Expected ',' or ']' at position {self._pos}")
+            raise _RepairParseError("Unterminated JSON array")
+        finally:
+            self._stack.pop()
+
+
+def repair_json_text(
+    raw_text: str,
+    *,
+    expected_keys: AbstractSet[str] | None = None,
+) -> str:
+    """Repair common LLM JSON glitches locally and return a valid RFC 8259 JSON string.
+
+    Handles unescaped ASCII double quotes inside string values, raw newlines/tabs,
+    invalid backslash escapes, trailing commas, and surrounding prose/code fences.
+    Raises ``ValueError`` if the input cannot be repaired into valid JSON.
+    """
+    candidates = _extract_json_candidates(raw_text)
+    if not candidates:
+        raise ValueError("Cannot repair empty JSON text")
+
+    for candidate in candidates:
+        try:
+            json.loads(candidate)
+            return candidate
+        except json.JSONDecodeError:
+            pass
+
+    key_passes: list[AbstractSet[str] | None] = (
+        [expected_keys, None] if expected_keys else [None]
+    )
+    last_err: Exception | None = None
+    for candidate in candidates:
+        for keys in key_passes:
+            try:
+                parsed = _JSONRepairParser(candidate, expected_keys=keys).parse()
+                return json.dumps(parsed, ensure_ascii=False)
+            except _RepairParseError as exc:
+                last_err = exc
+
+    raise ValueError(f"Failed to repair malformed JSON: {last_err}") from last_err
+
+
+def _extract_schema_keys(response_schema: type[BaseModel]) -> frozenset[str] | None:
+    """Collect expected object property names from a Pydantic model schema, or None if open-ended."""
+    schema = response_schema.model_json_schema()
+    keys: set[str] = set()
+    has_open_object = False
+
+    def _walk(node: Any) -> None:
+        nonlocal has_open_object
+        if isinstance(node, list):
+            for item in node:
+                _walk(item)
+            return
+        if not isinstance(node, dict):
+            return
+        addl = node.get("additionalProperties")
+        if addl is True or isinstance(addl, dict):
+            has_open_object = True
+        props = node.get("properties")
+        if isinstance(props, dict):
+            keys.update(props.keys())
+            for prop_schema in props.values():
+                _walk(prop_schema)
+        for sub_key in ("$defs", "definitions"):
+            defs = node.get(sub_key)
+            if isinstance(defs, dict):
+                for def_schema in defs.values():
+                    _walk(def_schema)
+        for sub_key in ("items", "anyOf", "oneOf", "allOf"):
+            if sub_key in node:
+                _walk(node[sub_key])
+
+    _walk(schema)
+    if has_open_object or not keys:
+        return None
+    return frozenset(keys)
+
+
+def _is_json_syntax_validation_error(exc: ValidationError) -> bool:
+    return any(err.get("type") == "json_invalid" for err in exc.errors())
+
+
+def _validate_structured_json(
+    raw_text: str | None,
+    response_schema: type[T],
+) -> tuple[T | None, str]:
+    """Validate raw LLM text against ``response_schema`` with local JSON syntax repair."""
+    cleaned_text = strip_json_fences(raw_text) if isinstance(raw_text, str) else ""
+    if not cleaned_text:
+        return None, "Response text was empty; expected a valid JSON object."
+
+    try:
+        return response_schema.model_validate_json(cleaned_text), ""
+    except ValidationError as exc:
+        if _is_json_syntax_validation_error(exc):
+            expected_keys = _extract_schema_keys(response_schema)
+            try:
+                repaired = repair_json_text(cleaned_text, expected_keys=expected_keys)
+            except ValueError:
+                repaired = None
+            if repaired is not None:
+                try:
+                    return response_schema.model_validate_json(repaired), ""
+                except ValidationError as repaired_exc:
+                    return None, _format_validation_error_summary(repaired_exc)
+        return None, _format_validation_error_summary(exc)
 
 
 def extract_usage_tokens(response: Any) -> tuple[int, int]:
@@ -258,7 +783,8 @@ def _build_repair_prompt(error_summary: str) -> str:
         f"{error_summary}\n\n"
         "Fix ALL validation errors above and return ONLY a single valid JSON object "
         "matching the required schema (ensure numeric scores obey their exact bounds "
-        "and 0.5-point increments where required, and all required text fields are non-empty)."
+        "and 0.5-point increments where required, all required text fields are non-empty, "
+        'and any quotation marks inside Chinese text use “” or 「」 rather than unescaped ASCII ").'
     )
 
 
@@ -627,22 +1153,15 @@ class GeminiClient(_BackoffMixin):
 
             raw_text = getattr(response, "text", None)
             last_raw_text = raw_text
-            cleaned_text = strip_json_fences(raw_text) if isinstance(raw_text, str) else ""
-
-            if not cleaned_text:
-                last_error_summary = "Response text was empty; expected a valid JSON object."
-            else:
-                try:
-                    parsed = response_schema.model_validate_json(cleaned_text)
-                    return LLMCallResult(
-                        parsed=parsed,
-                        input_tokens=total_input_tokens,
-                        output_tokens=total_output_tokens,
-                        attempts=total_attempts,
-                        repair_attempts=repair_idx,
-                    )
-                except ValidationError as exc:
-                    last_error_summary = _format_validation_error_summary(exc)
+            parsed, last_error_summary = _validate_structured_json(raw_text, response_schema)
+            if parsed is not None:
+                return LLMCallResult(
+                    parsed=parsed,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    attempts=total_attempts,
+                    repair_attempts=repair_idx,
+                )
 
             if repair_idx < self._max_schema_repairs:
                 repair_prompt = _build_repair_prompt(last_error_summary)
@@ -855,22 +1374,15 @@ class _OpenAICompatibleClient(_BackoffMixin):
 
             raw_text = _extract_openai_text(response)
             last_raw_text = raw_text
-            cleaned_text = strip_json_fences(raw_text) if isinstance(raw_text, str) else ""
-
-            if not cleaned_text:
-                last_error_summary = "Response text was empty; expected a valid JSON object."
-            else:
-                try:
-                    parsed = response_schema.model_validate_json(cleaned_text)
-                    return LLMCallResult(
-                        parsed=parsed,
-                        input_tokens=total_input_tokens,
-                        output_tokens=total_output_tokens,
-                        attempts=total_attempts,
-                        repair_attempts=repair_idx,
-                    )
-                except ValidationError as exc:
-                    last_error_summary = _format_validation_error_summary(exc)
+            parsed, last_error_summary = _validate_structured_json(raw_text, response_schema)
+            if parsed is not None:
+                return LLMCallResult(
+                    parsed=parsed,
+                    input_tokens=total_input_tokens,
+                    output_tokens=total_output_tokens,
+                    attempts=total_attempts,
+                    repair_attempts=repair_idx,
+                )
 
             if repair_idx < self._max_schema_repairs:
                 repair_prompt = _build_repair_prompt(last_error_summary)

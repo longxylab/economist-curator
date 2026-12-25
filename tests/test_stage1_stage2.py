@@ -687,3 +687,60 @@ class TestAiHubMixStage1AndStage2:
             pix = pymupdf.Pixmap(raw_jpg)
             assert pix.xres == 158
             assert pix.yres == 158
+
+    def test_aihubmix_stage2_repairs_unescaped_quotes_in_chinese_commentary_without_retry(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = _create_multi_page_pdf(
+            tmp_path / "issue_mendacious.pdf",
+            ["Cover", "Mendacious page 1", "Mendacious page 2"],
+        )
+        article = ArticleRecord(
+            article_id="2026-11-28_p055_01",
+            section="Asia",
+            toc_label="Online scams",
+            headline="Mendacious",
+            printed_page_start=55,
+            printed_page_end=56,
+            pdf_page_start=2,
+            pdf_page_end=3,
+            word_count=1600,
+        )
+        sdk = _RecordingOpenAISDK(
+            [
+                '{"confirmed_headline":"Mendacious",'
+                '"confirmed_printed_pages":"55-56",'
+                '"scores":{"info_gain":2.5,"evidence_argument":2.5,'
+                '"long_term_value":1.5,"reading_roi":1.5},'
+                '"has_irreplaceable_strength":false,'
+                '"standout_strength":"把"人圈"的变现链条拆得很实：通过"空壳男性账号"批量引流。",'
+                '"main_weakness":"对监管打击后的地下转移机制讨论有限。",'
+                '"worth_full_read":true,'
+                '"recommendation_reason":"拆解"人圈"与"空壳男性账号"的变现链条。"}'
+            ]
+        )
+        client = AiHubMixClient(sdk_client=sdk)
+        cfg = AppConfig()
+
+        doc = pymupdf.open(pdf_path)
+        try:
+            res = judge_article(
+                client,
+                doc,
+                article,
+                "Article about online scams.",
+                issue_date="2026-11-28",
+                config=cfg,
+            )
+        finally:
+            doc.close()
+
+        assert isinstance(res.parsed, Stage2Result)
+        assert res.parsed.confirmed_headline == "Mendacious"
+        assert res.parsed.total_score == 8.0
+        assert res.parsed.is_selected(threshold=9.0) is False
+        assert '"人圈"' in res.parsed.standout_strength
+        assert '"空壳男性账号"' in res.parsed.standout_strength
+        assert res.attempts == 1
+        assert res.repair_attempts == 0
+        assert len(sdk.calls) == 1

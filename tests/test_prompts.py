@@ -53,6 +53,16 @@ class TestPromptLoader:
         # Shared page disambiguation
         assert "multiple articles" in prompt.lower() or "多篇文章" in prompt
 
+    def test_stage2_prompt_enforces_chinese_quotes_and_forbids_unescaped_ascii_quotes(
+        self,
+    ) -> None:
+        prompt = load_stage2_prompt()
+        assert "“”" in prompt
+        assert "「」" in prompt
+        assert "半角双引号" in prompt or '英文双引号' in prompt
+        assert "未转义" in prompt
+        assert "严禁" in prompt
+
     def test_loads_custom_override_prompt_files(self, tmp_path: Path) -> None:
         s1_file = tmp_path / "custom_s1.md"
         s2_file = tmp_path / "custom_s2.md"
