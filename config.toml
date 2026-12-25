@@ -1,6 +1,6 @@
 [paths]
-inbox_dir = "~/Desktop/Economists_inbox"
-output_dir = "~/Desktop/The-Economist"
+inbox_dir = "~/Desktop/economist-inbox"
+output_dir = "~/Desktop/economist-curated"
 
 [models]
 # Default provider when API_PROVIDER is not set in env / .env:
